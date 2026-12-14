@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StrataForge — Validated, Leakage-Guarded Data Modeling</title>
+  <meta name="description" content="StrataForge: Upload local datasets, validate format and model compatibility across 11 scientific classifications and 62 data models, inspect Leakage-Guarded diagnostics, and download reproducible outputs." />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f6e66'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='Georgia,serif' font-weight='700' font-size='15'%3ESF%3C/text%3E%3C/svg%3E" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <header class="site-header" id="site-header">
+    <div class="header-inner">
+      <div class="brand-block">
+        <a href="#workbench" class="brand-link" id="brand-home-link" data-nav="workbench">
+          <span class="brand-mark" aria-hidden="true">SF</span>
+          <span>
+            <span class="brand-name" id="brand-name">StrataForge</span>
+            <span class="brand-sub">Validated &middot; Leakage-Guarded Analytics</span>
+          </span>
+        </a>
+      </div>
+
+      <nav class="main-nav" aria-label="Primary navigation">
+        <button class="nav-tab is-active" id="nav-workbench" data-nav="workbench" type="button">Workbench</button>
+        <button class="nav-tab" id="nav-catalog" data-nav="catalog" type="button">Model Taxonomy</button>
+        <button class="nav-tab" id="nav-docs" data-nav="docs" type="button">Documentation</button>
+        <button class="nav-tab" id="nav-legal" data-nav="legal" type="button">Terms &amp; Rights</button>
+      </nav>
+
+      <div class="header-actions">
+        <button class="btn btn-ghost btn-sm" id="btn-open-guide" type="button">Quick Guide</button>
+        <button class="btn btn-outline-danger btn-sm" id="btn-purge-session" type="button" title="Immediately erase all uploaded data and results from server memory">Purge Data</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="app-main">
+    <!-- ==================== VIEW 1: WORKBENCH ==================== -->
+    <section class="view-section is-active" id="view-workbench" aria-labelledby="workbench-heading">
+      <div class="workbench-intro">
+        <div>
+          <h1 id="workbench-heading" class="page-title">Upload, Validate &amp; Model Any Dataset</h1>
+          <p class="page-lead">
+            Every file passes 4-layer format, content, PII, and Leakage-Guard validation before modeling across
+            <strong>11 classifications</strong> and <strong>62 executable data models</strong>.
+          </p>
+        </div>
+        <div class="workflow-progress" aria-label="Workflow steps">
+          <div class="step-chip is-current" id="step-chip-1"><span class="step-num">1</span> Input &amp; Validate</div>
+          <div class="step-chip" id="step-chip-2"><span class="step-num">2</span> Select Model</div>
+          <div class="step-chip" id="step-chip-3"><span class="step-num">3</span> Configure &amp; Run</div>
+          <div class="step-chip" id="step-chip-4"><span class="step-num">4</span> Results &amp; Export</div>
+        </div>
+      </div>
+
+      <!-- STEP 1: DATA INPUT -->
+      <section class="panel" id="panel-upload" aria-label="Data input">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">1. Input Your Data</h2>
+            <p class="panel-desc">Select a file from your computer or drag and drop below. Formats are verified by both extension and internal binary/text content.</p>
+          </div>
+          <span class="meta-note">Max 50 MB &middot; Ephemeral session processing</span>
+        </div>
+
+        <div class="upload-grid">
+          <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Upload data file from local computer">
+            <input type="file" id="file-input" class="visually-hidden"
+              accept=".csv,.tsv,.xlsx,.xlsm,.xls,.json,.jsonl,.ndjson,.parquet,.feather,.docx,.txt,.md,.pdf,.py,.sqlite,.db" />
+            <div class="dropzone-title">Drop your dataset here or click to browse local files</div>
+            <div class="dropzone-formats">
+              Supported: <code>.csv</code> <code>.tsv</code> <code>.xlsx</code> <code>.xls</code> <code>.json</code>
+              <code>.jsonl</code> <code>.parquet</code> <code>.feather</code> <code>.docx</code> <code>.pdf</code>
+              <code>.txt</code> <code>.py</code> (pandas) <code>.sqlite</code>
+            </div>
+            <div class="dropzone-cta">
+              <button class="btn btn-primary" id="btn-choose-file" type="button">Select File from Computer</button>
+            </div>
+          </div>
+
+          <div class="samples-box">
+            <div class="samples-heading">Or start instantly with a sample dataset</div>
+            <div class="samples-list" id="samples-list">
+              <!-- Populated dynamically from /api/meta -->
+            </div>
+          </div>
+        </div>
+
+        <div class="upload-status" id="upload-status" hidden></div>
+      </section>
+
+      <!-- VALIDATION & COMPATIBILITY REPORT (Shown after upload) -->
+      <section class="panel" id="panel-validation" hidden aria-label="Data validation report">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">Validation &amp; Global Model Eligibility Report</h2>
+            <p class="panel-desc" id="val-file-summary"></p>
+          </div>
+          <div class="panel-controls" id="reparse-controls"></div>
+        </div>
+
+        <div class="verdict-banner" id="val-verdict-banner"></div>
+
+        <div class="val-metrics-row" id="val-metrics-row"></div>
+
+        <div class="val-two-col">
+          <div class="sub-block">
+            <h3 class="sub-title">4-Layer File &amp; Content Verification</h3>
+            <ul class="check-list" id="val-layer-checks"></ul>
+            <div id="val-language-box" hidden></div>
+          </div>
+          <div class="sub-block">
+            <h3 class="sub-title">Data Cascade, Leakage &amp; PII Audit</h3>
+            <div id="val-audit-notes"></div>
+          </div>
+        </div>
+
+        <div class="sub-block" id="val-category-summary-wrap" hidden>
+          <h3 class="sub-title">Compatibility Across All 11 Model Classifications</h3>
+          <div class="category-eligibility-grid" id="val-category-grid"></div>
+        </div>
+
+        <details class="collapsible-block" id="details-preview">
+          <summary>Inspect Dataset Schema &amp; First 30 Rows</summary>
+          <div class="collapsible-body">
+            <div class="tabs-inline">
+              <button class="tab-pill is-active" data-preview-tab="schema" type="button">Column Schema &amp; Quality</button>
+              <button class="tab-pill" data-preview-tab="rows" type="button">Data Table Preview</button>
+              <button class="tab-pill" data-preview-tab="datasheet" type="button">Dataset Datasheet (Gebru et al.)</button>
+            </div>
+            <div id="preview-schema-pane"></div>
+            <div id="preview-rows-pane" hidden></div>
+            <div id="preview-datasheet-pane" hidden></div>
+          </div>
+        </details>
+      </section>
+
+      <!-- STEP 2 & 3: MODEL SELECTION + CONFIGURATION -->
+      <section class="panel" id="panel-modeling" hidden aria-label="Model selection and configuration">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">2. Select a Data Model &amp; Configure Run</h2>
+            <p class="panel-desc">Models are structured under 11 classifications and automatically badged by compatibility with your uploaded dataset.</p>
+          </div>
+          <div class="filter-bar">
+            <input type="search" id="model-search" class="text-input" placeholder="Search 62 models (e.g. XGBoost, ARIMA, PCA, LDA)..." aria-label="Search models" />
+            <select id="model-compat-filter" class="select-input" aria-label="Filter by compatibility">
+              <option value="all">All Models (62)</option>
+              <option value="ready">Compatible Only</option>
+              <option value="incompatible">Incompatible Only</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="modeling-layout">
+          <div class="model-browser">
+            <div class="cat-tabs" id="cat-filter-tabs" role="tablist" aria-label="Model classifications"></div>
+            <div class="model-list" id="model-list"></div>
+          </div>
+
+          <aside class="model-config-pane" id="model-config-pane" aria-label="Selected model configuration">
+            <div class="empty-config" id="empty-config-msg">
+              <h3>Select a Model to Configure</h3>
+              <p>Click any model on the left to inspect its Data Contract, check column compatibility, adjust hyperparameters, and execute.</p>
+            </div>
+
+            <div id="active-config-form" hidden>
+              <div class="config-head">
+                <span class="config-cat-label" id="cfg-cat-label"></span>
+                <h3 class="config-model-name" id="cfg-model-name"></h3>
+                <p class="config-model-guide" id="cfg-model-guide"></p>
+              </div>
+
+              <div class="compat-box" id="cfg-compat-box"></div>
+
+              <div class="form-section" id="cfg-columns-section"></div>
+              <div class="form-section" id="cfg-params-section"></div>
+
+              <div class="config-actions">
+                <button class="btn btn-primary btn-block" id="btn-run-model" type="button">Validate &amp; Apply Model</button>
+              </div>
+              <div class="run-error" id="run-error" hidden></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- STEP 4: RESULTS, VISUALIZATIONS, EXPLAINABILITY & DOWNLOADS -->
+      <section class="panel" id="panel-results" hidden aria-label="Model results and downloads">
+        <div class="panel-header">
+          <div>
+            <span class="config-cat-label" id="res-cat-label"></span>
+            <h2 class="panel-title" id="res-model-title">Model Results</h2>
+            <p class="panel-desc" id="res-runtime-meta"></p>
+          </div>
+          <div class="download-bar" id="download-bar">
+            <button class="btn btn-primary btn-sm" data-download="csv" type="button">Download Output (.csv)</button>
+            <button class="btn btn-secondary btn-sm" data-download="html" type="button">Report (.html)</button>
+            <button class="btn btn-secondary btn-sm" data-download="json" type="button">Metrics (.json)</button>
+            <button class="btn btn-secondary btn-sm" data-download="modelcard" type="button">Model Card (.md)</button>
+            <button class="btn btn-secondary btn-sm" data-download="python" type="button">Python Code (.py)</button>
+          </div>
+        </div>
+
+        <div class="interpretation-box" id="res-interpretation"></div>
+
+        <div class="kpi-grid" id="res-kpi-grid"></div>
+
+        <div class="charts-grid" id="res-charts-grid"></div>
+
+        <div class="tabs-inline results-tabs" role="tablist">
+          <button class="tab-pill is-active" data-res-tab="output" type="button">Output Table &amp; Predictions</button>
+          <button class="tab-pill" data-res-tab="diagnostics" type="button">Diagnostics &amp; Drivers</button>
+          <button class="tab-pill" data-res-tab="leakage" type="button">Leakage Guard Audit</button>
+          <button class="tab-pill" data-res-tab="modelcard" type="button">Model Card</button>
+          <button class="tab-pill" data-res-tab="code" type="button">Reproducible Python</button>
+        </div>
+
+        <div class="res-pane" id="res-pane-output"></div>
+        <div class="res-pane" id="res-pane-diagnostics" hidden></div>
+        <div class="res-pane" id="res-pane-leakage" hidden></div>
+        <div class="res-pane" id="res-pane-modelcard" hidden></div>
+        <div class="res-pane" id="res-pane-code" hidden></div>
+      </section>
+    </section>
+
+    <!-- ==================== VIEW 2: MODEL TAXONOMY ==================== -->
+    <section class="view-section" id="view-catalog" aria-labelledby="catalog-heading">
+      <div class="section-intro">
+        <h1 id="catalog-heading" class="page-title">Complete Data Model Taxonomy</h1>
+        <p class="page-lead">
+          Explore all <strong>11 scientific classifications</strong> and <strong>62 executable models</strong>, including plain-English selection guides and Data Contract preconditions.
+        </p>
+      </div>
+      <div id="taxonomy-container"></div>
+    </section>
+
+    <!-- ==================== VIEW 3: DOCUMENTATION ==================== -->
+    <section class="view-section" id="view-docs" aria-labelledby="docs-heading">
+      <div class="section-intro">
+        <h1 id="docs-heading" class="page-title">Platform Documentation &amp; Plain-Language Guides</h1>
+        <p class="page-lead">
+          Simple, step-by-step explanations for first-time tasks alongside deeper guides on leakage prevention, statistical inference, and reproducibility.
+        </p>
+      </div>
+      <div class="docs-layout" id="docs-container"></div>
+    </section>
+
+    <!-- ==================== VIEW 4: TERMS, RIGHTS & GOVERNANCE ==================== -->
+    <section class="view-section" id="view-legal" aria-labelledby="legal-heading">
+      <div class="section-intro">
+        <h1 id="legal-heading" class="page-title">Terms, Rights, Responsibilities &amp; Research Governance</h1>
+        <p class="page-lead">
+          Transparent data ownership, privacy protections, user &amp; platform responsibilities, AI disclaimers, and the academic literature grounding this platform.
+        </p>
+      </div>
+      <div id="legal-container"></div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div>
+        <strong id="footer-brand-name">StrataForge</strong> &middot; Ephemeral session processing &middot; You retain 100% ownership of your data and outputs.
+      </div>
+      <div class="footer-links">
+        <button class="link-btn" data-nav="docs" type="button">Documentation</button>
+        <button class="link-btn" data-nav="legal" type="button">Terms &amp; Conditions</button>
+        <button class="link-btn" id="btn-footer-guide" type="button">Quick Guide</button>
+      </div>
+    </div>
+  </footer>
+
+  <!-- ==================== FIRST-VISIT INTERACTIVE SHORT GUIDE MODAL ==================== -->
+  <div class="modal-backdrop" id="guide-modal" hidden role="dialog" aria-modal="true" aria-labelledby="guide-modal-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-step-indicator" id="guide-step-indicator">Step 1 of 4</span>
+        <button class="btn-icon" id="btn-close-guide" type="button" aria-label="Close guide">&times;</button>
+      </div>
+      <h2 class="modal-title" id="guide-modal-title">Welcome to StrataForge</h2>
+      <div class="modal-body" id="guide-modal-body"></div>
+      <div class="modal-footer">
+        <label class="checkbox-inline">
+          <input type="checkbox" id="guide-dont-show" />
+          <span>Don't show automatically on next visit</span>
+        </label>
+        <div class="modal-nav-btns">
+          <button class="btn btn-ghost btn-sm" id="btn-guide-prev" type="button">Back</button>
+          <button class="btn btn-primary btn-sm" id="btn-guide-next" type="button">Next Step</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast notification -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/static/js/charts.js"></script>
+  <script src="/static/js/docs_content.js"></script>
+  <script src="/static/js/legal_view.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
