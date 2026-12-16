@@ -1,4 +1,4 @@
-"""Comprehensive catalog of 56 data science models structured under 11 classifications.
+"""Comprehensive catalog of 62 data science models structured under 11 classifications.
 
 Each model defines explicit Data Contract preconditions (inspired by Breck et al. MLSys 2019
 and Sambasivan et al. CHI 2021) used by the compatibility validator to check whether an

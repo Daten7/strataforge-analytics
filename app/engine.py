@@ -1,4 +1,4 @@
-"""Complete Leakage-Guarded Execution Engine for all 56 models across 11 classifications.
+"""Complete Leakage-Guarded Execution Engine for all 62 models across 11 classifications.
 
 Generates for every run:
 - Evaluation metrics & diagnostics
@@ -333,6 +333,28 @@ def _auto_select_features(df: pd.DataFrame, profile: Dict[str, Any], exclude: Li
     return cols
 
 
+def _resolve_supervised_features(
+    df: pd.DataFrame,
+    profile: Dict[str, Any],
+    tcol: str,
+    requested: Optional[List[str]],
+) -> List[str]:
+    """Return deduplicated valid predictor columns strictly excluding the target column."""
+    if requested:
+        seen: set[str] = set()
+        cleaned: List[str] = []
+        for c in requested:
+            if c in df.columns and c != tcol and c not in seen:
+                seen.add(c)
+                cleaned.append(c)
+        if cleaned:
+            return cleaned
+    fallback = _auto_select_features(df, profile, [tcol])
+    if not fallback:
+        raise ValueError(f"No valid predictor features remain after excluding target column '{tcol}'.")
+    return fallback
+
+
 def run_model(
     df: pd.DataFrame,
     filename: str,
@@ -341,7 +363,7 @@ def run_model(
     config: Optional[Dict[str, Any]] = None,
     params: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
-    """Validate and execute any of the 56 models, returning (result_dict, output_dataframe)."""
+    """Validate and execute any of the 62 models, returning (result_dict, output_dataframe)."""
     t0 = time.perf_counter()
     cfg = dict(config or {})
     user_params = dict(params or {})
@@ -438,7 +460,7 @@ def run_model(
     # =========================================================================
     if cat_id == "regression":
         tcol = cfg["target_col"]
-        fcols = cfg.get("feature_cols") or _auto_select_features(df, profile, [tcol])
+        fcols = _resolve_supervised_features(df, profile, tcol, cfg.get("feature_cols"))
         cfg["feature_cols"] = fcols
         work = df[fcols + [tcol]].dropna(subset=[tcol]).copy()
         X, y = work[fcols], work[tcol].astype(float)
@@ -567,7 +589,7 @@ def run_model(
     # =========================================================================
     elif cat_id == "classification":
         tcol = cfg["target_col"]
-        fcols = cfg.get("feature_cols") or _auto_select_features(df, profile, [tcol])
+        fcols = _resolve_supervised_features(df, profile, tcol, cfg.get("feature_cols"))
         cfg["feature_cols"] = fcols
         work = df[fcols + [tcol]].dropna(subset=[tcol]).copy()
         X = work[fcols]
@@ -1686,7 +1708,7 @@ def run_model(
     # =========================================================================
     elif cat_id == "automl":
         tcol = cfg["target_col"]
-        fcols = cfg.get("feature_cols") or _auto_select_features(df, profile, [tcol])
+        fcols = _resolve_supervised_features(df, profile, tcol, cfg.get("feature_cols"))
         cfg["feature_cols"] = fcols
         work = df[fcols + [tcol]].dropna(subset=[tcol]).copy()
         test_size = float(resolved_params["test_size"])

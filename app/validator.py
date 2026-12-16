@@ -397,6 +397,7 @@ def parse_uploaded_file(
             with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tf:
                 tf.write(raw)
                 tmp_path = tf.name
+            conn: Optional[sqlite3.Connection] = None
             try:
                 conn = sqlite3.connect(tmp_path)
                 tables = [
@@ -413,9 +414,10 @@ def parse_uploaded_file(
                 # Table name comes directly from sqlite_master
                 quoted = '"' + chosen.replace('"', '""') + '"'
                 df = pd.read_sql_query(f"SELECT * FROM {quoted}", conn)
-                conn.close()
                 result["modality"] = "tabular"
             finally:
+                if conn is not None:
+                    conn.close()
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
 
