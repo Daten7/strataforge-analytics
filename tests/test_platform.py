@@ -257,7 +257,7 @@ def test_target_excluded_from_features_and_empty_sqlite_rejected():
             "model_id": "linear_regression",
             "config": {
                 "target_col": "sale_price_usd",
-                "feature_cols": ["sale_price_usd", "sqft", "bedrooms"],
+                "feature_cols": ["sale_price_usd", "floor_area_sqft", "bedrooms"],
             },
         },
     )
@@ -278,3 +278,152 @@ def test_target_excluded_from_features_and_empty_sqlite_rejected():
             r_empty = client.post("/api/upload", files={"file": ("empty.sqlite", f.read())})
         assert r_empty.status_code == 200
         assert r_empty.json()["valid"] is False
+
+
+# ---------------------------------------------------------------------------
+# Regression tests: eligibility must match execution, inputs must be validated,
+# and the exported Python script must be safe and actually reproduce the run.
+# ---------------------------------------------------------------------------
+
+import ast
+import os
+import re
+import subprocess
+import sys
+
+import numpy as np
+
+from app.samples import generate_sample_bytes
+
+
+def _upload_df(df: pd.DataFrame, name: str = "data.csv") -> dict:
+    r = client.post("/api/upload", files={"file": (name, df.to_csv(index=False).encode())})
+    assert r.status_code == 200
+    return r.json()
+
+
+def _assert_every_ready_model_runs(upload: dict) -> None:
+    for mid, verdict in upload["eligibility"]["models"].items():
+        if verdict["compatible"]:
+            r = client.post("/api/run", json={"dataset_id": upload["dataset_id"], "model_id": mid})
+            assert r.status_code == 200, f"{mid} was reported ready but failed: {r.text}"
+
+
+def test_ttest_not_ready_when_only_group_candidate_is_the_target():
+    # 'flag' is the only numeric column (so it becomes the default target) and the only
+    # two-group column; the codes are all unique (ID-like). No valid group column remains.
+    df = pd.DataFrame({"code": [f"K{i:03d}" for i in range(30)], "flag": [0, 1] * 15})
+    up = _upload_df(df)
+    assert up["eligibility"]["models"]["ttest_mannwhitney"]["compatible"] is False
+    r = client.post("/api/run", json={"dataset_id": up["dataset_id"], "model_id": "ttest_mannwhitney"})
+    assert r.status_code == 400
+
+    # Explicitly choosing the target as the grouping column is rejected too
+    v = client.post(
+        "/api/validate-model",
+        json={"dataset_id": up["dataset_id"], "model_id": "ttest_mannwhitney", "config": {"target_col": "flag", "group_col": "flag"}},
+    ).json()
+    assert v["compatible"] is False
+
+
+def test_european_decimal_comma_csv_is_numeric_and_eligibility_is_accurate():
+    raw = ("v1;v2;v3\n" + "\n".join(f"{i},5;{i * 2},1;{i % 2}" for i in range(30))).encode()
+    up = client.post("/api/upload", files={"file": ("eu.csv", raw)}).json()
+    assert up["valid"] is True
+    numeric = up["profile"]["numeric_cols"]
+    assert {"v1", "v2", "v3"} <= set(numeric)
+    assert up["preview"]["rows"][1]["v1"] == 1.5
+    _assert_every_ready_model_runs(up)
+
+    # A file whose values already use '.' decimals must not be reinterpreted
+    mixed = client.post("/api/upload", files={"file": ("m.csv", b"a;b\n1.5;x\n3.5;y\n7.5;z\n")}).json()
+    assert [r["a"] for r in mixed["preview"]["rows"]] == [1.5, 3.5, 7.5]
+
+
+def test_parameters_outside_catalog_bounds_are_rejected():
+    ds = client.post("/api/samples/housing_regression").json()["dataset_id"]
+    for model_id, params in [
+        ("random_forest_regressor", {"n_estimators": 10_000_000}),
+        ("random_forest_regressor", {"n_estimators": -5}),
+        ("ridge_regression", {"test_size": 1.5}),
+        ("ridge_regression", {"alpha": "abc"}),
+        ("ridge_regression", {"alpha": "nan"}),
+        ("ridge_regression", {"alpha": "inf"}),
+        ("correlation_analysis", {"method": "not-a-method"}),
+    ]:
+        r = client.post("/api/run", json={"dataset_id": ds, "model_id": model_id, "params": params})
+        assert r.status_code == 400, f"{model_id} {params}: {r.status_code} {r.text}"
+
+
+def test_nonexistent_configured_columns_return_400_not_500():
+    ds = client.post("/api/samples/customer_churn").json()["dataset_id"]
+    for model_id, config in [
+        ("chi_square_test", {"cat_col_1": "nope", "cat_col_2": "nope2"}),
+        ("kmeans_clustering", {"feature_cols": ["does_not_exist"]}),
+        ("random_forest_classifier", {"target_col": "missing_target"}),
+        ("ttest_mannwhitney", {"group_col": ["not", "a", "string"]}),
+    ]:
+        r = client.post("/api/run", json={"dataset_id": ds, "model_id": model_id, "config": config})
+        assert r.status_code == 400, f"{model_id} {config}: {r.status_code} {r.text}"
+        v = client.post("/api/validate-model", json={"dataset_id": ds, "model_id": model_id, "config": config})
+        assert v.status_code == 200 and v.json()["compatible"] is False
+
+
+def test_generated_script_escapes_untrusted_file_and_column_names():
+    evil_name = 'evil"); import os; os.system("id"); ("x\n.csv'
+    df = pd.DataFrame({'y"bad\nimport os': np.random.default_rng(0).random(30), "x": np.arange(30.0)})
+    up = client.post("/api/upload", files={"file": (evil_name, df.to_csv(index=False).encode())}).json()
+    r = client.post(
+        "/api/run",
+        json={"dataset_id": up["dataset_id"], "model_id": "linear_regression", "config": {"target_col": up["profile"]["numeric_cols"][0]}},
+    )
+    assert r.status_code == 200, r.text
+    tree = ast.parse(r.json()["python_code"])  # must be valid Python
+    imported = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
+    assert "os" not in imported
+    assert not any(isinstance(n, ast.Attribute) and n.attr == "system" for n in ast.walk(tree))
+
+
+# One representative model per category; each generated script is executed for real
+REPRODUCIBILITY_CASES = [
+    ("housing_regression", "random_forest_regressor"),
+    ("customer_churn", "logistic_regression"),
+    ("housing_regression", "kmeans_clustering"),
+    ("housing_regression", "pca"),
+    ("housing_regression", "isolation_forest"),
+    ("retail_timeseries", "arima"),
+    ("customer_churn", "ttest_mannwhitney"),
+    ("research_abstracts_nlp", "text_classification"),
+    ("market_basket", "apriori_rules"),
+    ("clinical_survival", "cox_ph"),
+    ("housing_regression", "automl_regression"),
+]
+
+
+@pytest.mark.parametrize("sample_id,model_id", REPRODUCIBILITY_CASES)
+def test_generated_script_runs_and_reproduces_metrics(tmp_path, sample_id, model_id):
+    filename, raw = generate_sample_bytes(sample_id)
+    (tmp_path / filename).write_bytes(raw)
+    ds = client.post(f"/api/samples/{sample_id}").json()["dataset_id"]
+    res = client.post("/api/run", json={"dataset_id": ds, "model_id": model_id})
+    assert res.status_code == 200, res.text
+    run = res.json()
+    script = tmp_path / "pipeline.py"
+    script.write_text(run["python_code"], encoding="utf-8")
+
+    env = dict(os.environ, OMP_NUM_THREADS="1")
+    proc = subprocess.run(
+        [sys.executable, "-W", "ignore", str(script)], cwd=tmp_path, capture_output=True, text=True, timeout=300, env=env
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # Every "Metric: value" line naming one of the run's metrics must match it,
+    # and the script must actually report at least one of them
+    compared = 0
+    for line in proc.stdout.splitlines():
+        m = re.match(r"^(.+?): (-?[\d.]+)$", line.strip())
+        if m and isinstance(run["metrics"].get(m.group(1)), (int, float)):
+            expected = float(run["metrics"][m.group(1)])
+            assert abs(float(m.group(2)) - expected) <= 1e-3 * max(1.0, abs(expected)), line
+            compared += 1
+    assert compared >= 1, f"script reported none of the run's metrics:\n{proc.stdout}"

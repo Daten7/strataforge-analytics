@@ -91,8 +91,9 @@ from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from xgboost import XGBClassifier, XGBRegressor
 
+from app.codegen import generate_python_code
 from app.models_catalog import CATEGORIES_BY_ID, MODELS_BY_ID
-from app.validator import validate_model_compatibility
+from app.validator import resolve_default_config, validate_model_compatibility
 
 warnings.filterwarnings("ignore")
 
@@ -240,86 +241,6 @@ def _build_model_card(
     }
 
 
-def _generate_python_code(
-    model_id: str,
-    filename: str,
-    config: Dict[str, Any],
-    params: Dict[str, Any],
-) -> str:
-    """Generate clean, self-contained reproducible Python code to eliminate vendor lock-in."""
-    cat = MODELS_BY_ID[model_id]["category"]
-    tcol = config.get("target_col", "target")
-    fcols = config.get("feature_cols", [])
-    if cat in ("regression", "classification"):
-        return f'''"""Reproducible Leakage-Guarded Python Pipeline — {MODELS_BY_ID[model_id]["name"]}"""
-import pandas as pd
-from sklearn.model_selection import train_test_split
-from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
-
-# 1. Load dataset
-df = pd.read_csv("{filename}")
-target = "{tcol}"
-features = {fcols!r} or [c for c in df.columns if c != target]
-df = df.dropna(subset=[target])
-X, y = df[features], df[target]
-
-# 2. Split BEFORE fitting any transformers (Leakage Guard — Kapoor & Narayanan 2023)
-X_train, X_test, y_train, y_test = train_test_split(
-    X, y, test_size={params.get("test_size", 0.2)}, random_state=42
-)
-
-num_cols = X.select_dtypes(include="number").columns.tolist()
-cat_cols = [c for c in X.columns if c not in num_cols]
-
-preprocessor = ColumnTransformer([
-    ("num", Pipeline([("imp", SimpleImputer(strategy="median")), ("sc", StandardScaler())]), num_cols),
-    ("cat", Pipeline([("imp", SimpleImputer(strategy="most_frequent")), ("ohe", OneHotEncoder(handle_unknown="ignore"))]), cat_cols),
-])
-
-# 3. Configure model ({model_id}) with parameters: {params}
-# Fit pipeline strictly on X_train, y_train, then evaluate on X_test, y_test.
-print("Train rows:", len(X_train), "Test rows:", len(X_test))
-'''
-    if cat == "time_series":
-        return f'''"""Reproducible Chronological Time-Series Pipeline — {MODELS_BY_ID[model_id]["name"]}"""
-import pandas as pd
-from statsmodels.tsa.holtwinters import ExponentialSmoothing
-from statsmodels.tsa.statespace.sarimax import SARIMAX
-
-df = pd.read_csv("{filename}")
-df["{config.get("date_col", "date")}"] = pd.to_datetime(df["{config.get("date_col", "date")}"])
-df = df.sort_values("{config.get("date_col", "date")}")
-y = df["{tcol}"].astype(float).reset_index(drop=True)
-
-# Chronological holdout split (zero future leakage)
-horizon = {params.get("horizon", 6)}
-train, test = y.iloc[:-horizon], y.iloc[-horizon:]
-print("Chronological train:", len(train), "Holdout:", len(test))
-'''
-    if cat == "nlp":
-        return f'''"""Reproducible NLP Pipeline — {MODELS_BY_ID[model_id]["name"]}"""
-import pandas as pd
-from sklearn.feature_extraction.text import TfidfVectorizer
-
-df = pd.read_csv("{filename}")
-docs = df["{config.get("text_col", "text")}"].fillna("").astype(str)
-vectorizer = TfidfVectorizer(max_features=1000, stop_words="english")
-X_tfidf = vectorizer.fit_transform(docs)
-print("Document-Term Matrix shape:", X_tfidf.shape)
-'''
-    return f'''"""Reproducible Data Science Script — {MODELS_BY_ID[model_id]["name"]}"""
-import pandas as pd
-
-# Dataset: {filename}
-# Model: {model_id} | Parameters: {params}
-df = pd.read_csv("{filename}")
-print(df.info())
-'''
-
-
 def _auto_select_features(df: pd.DataFrame, profile: Dict[str, Any], exclude: List[str], numeric_only: bool = False) -> List[str]:
     excl = set(exclude) | set(profile["constant_cols"]) | set(profile["id_like_cols"])
     if numeric_only:
@@ -355,6 +276,44 @@ def _resolve_supervised_features(
     return fallback
 
 
+def resolve_params(model_meta: Dict[str, Any], user_params: Dict[str, Any]) -> Dict[str, Any]:
+    """Fill defaults and enforce the catalog's type, range and option constraints.
+
+    The UI limits these too, but the API is reachable directly, and an unbounded
+    value (e.g. 10 million trees) would tie up the server.
+    """
+    resolved: Dict[str, Any] = {}
+    for pspec in model_meta.get("params", []):
+        pname = pspec["name"]
+        label = pspec.get("label", pname)
+        raw_val = user_params.get(pname, pspec["default"])
+        ptype = pspec["type"]
+        if ptype in ("int", "float"):
+            if isinstance(raw_val, bool):
+                raise ValueError(f"Parameter '{label}' must be a number.")
+            try:
+                num = float(raw_val)
+            except (TypeError, ValueError):
+                raise ValueError(f"Parameter '{label}' must be a number; got {raw_val!r}.") from None
+            if not math.isfinite(num):
+                raise ValueError(f"Parameter '{label}' must be a finite number.")
+            if ptype == "int":
+                if num != int(num):
+                    raise ValueError(f"Parameter '{label}' must be a whole number; got {raw_val!r}.")
+                num = int(num)
+            lo, hi = pspec.get("min"), pspec.get("max")
+            if (lo is not None and num < lo) or (hi is not None and num > hi):
+                raise ValueError(f"Parameter '{label}' must be between {lo} and {hi}; got {raw_val!r}.")
+            resolved[pname] = num
+        elif ptype == "select":
+            if raw_val not in pspec.get("options", []):
+                raise ValueError(f"Parameter '{label}' must be one of {pspec.get('options')}; got {raw_val!r}.")
+            resolved[pname] = raw_val
+        else:
+            resolved[pname] = raw_val
+    return resolved
+
+
 def run_model(
     df: pd.DataFrame,
     filename: str,
@@ -362,8 +321,13 @@ def run_model(
     model_id: str,
     config: Optional[Dict[str, Any]] = None,
     params: Optional[Dict[str, Any]] = None,
+    source: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
-    """Validate and execute any of the 62 models, returning (result_dict, output_dataframe)."""
+    """Validate and execute any of the 62 models, returning (result_dict, output_dataframe).
+
+    ``source`` describes how the dataset was read (extension, sheet/table, read
+    options) so the generated Python script can reload it the same way.
+    """
     t0 = time.perf_counter()
     cfg = dict(config or {})
     user_params = dict(params or {})
@@ -374,73 +338,11 @@ def run_model(
     model_meta = MODELS_BY_ID[model_id]
     cat_id = model_meta["category"]
 
-    # Fill default params
-    resolved_params: Dict[str, Any] = {}
-    for pspec in model_meta.get("params", []):
-        pname = pspec["name"]
-        raw_val = user_params.get(pname, pspec["default"])
-        if pspec["type"] == "int":
-            resolved_params[pname] = int(float(raw_val))
-        elif pspec["type"] == "float":
-            resolved_params[pname] = float(raw_val)
-        else:
-            resolved_params[pname] = raw_val
+    resolved_params = resolve_params(model_meta, user_params)
 
     # Fill sensible defaults for required columns if not explicitly provided
-    contract = model_meta["contract"]
-    if contract.get("requires_target") and not cfg.get("target_col"):
-        ttype = contract.get("target_type")
-        if ttype == "numeric":
-            cands = [c for c in profile["numeric_cols"] if c not in profile["constant_cols"] and c not in profile["id_like_cols"]]
-            if cands:
-                cfg["target_col"] = cands[-1]
-        elif ttype == "non_negative_numeric":
-            cands = [c for c in profile["non_negative_numeric_cols"] if c not in profile["constant_cols"] and c not in profile["id_like_cols"]]
-            if cands:
-                cfg["target_col"] = cands[-1]
-        elif ttype == "categorical":
-            cands = [
-                c for c in profile["categorical_cols"]
-                if c not in profile["id_like_cols"] and 2 <= int(df[c].dropna().nunique()) <= 25
-            ]
-            if cands:
-                cfg["target_col"] = cands[-1]
-
-    if contract.get("requires_datetime_col") and not cfg.get("date_col") and profile["datetime_cols"]:
-        cfg["date_col"] = profile["datetime_cols"][0]
-
-    if contract.get("requires_text_col") and not cfg.get("text_col") and profile["text_cols"]:
-        cfg["text_col"] = profile["text_cols"][0]
-
-    if contract.get("requires_group_col") and not cfg.get("group_col"):
-        cands = [
-            c for c in profile["categorical_cols"]
-            if c not in profile["id_like_cols"] and c != cfg.get("target_col")
-        ]
-        if model_id == "ttest_mannwhitney":
-            cands = [c for c in cands if int(df[c].dropna().nunique()) == 2]
-        else:
-            cands = [c for c in cands if 2 <= int(df[c].dropna().nunique()) <= 20]
-        if cands:
-            cfg["group_col"] = cands[0]
-
-    if contract.get("requires_two_categoricals"):
-        valid_cats = [
-            c for c in profile["categorical_cols"]
-            if c not in profile["id_like_cols"] and 2 <= int(df[c].dropna().nunique()) <= 30
-        ]
-        if not cfg.get("cat_col_1") and len(valid_cats) >= 1:
-            cfg["cat_col_1"] = valid_cats[0]
-        if not cfg.get("cat_col_2") and len(valid_cats) >= 2:
-            cfg["cat_col_2"] = valid_cats[1]
-
-    if contract.get("requires_survival_cols"):
-        pos_dur = [c for c in profile["non_negative_numeric_cols"] if c not in profile["binary_cols"] and c not in profile["constant_cols"]]
-        events = [c for c in profile["binary_cols"] if c not in profile["constant_cols"]]
-        if not cfg.get("duration_col") and pos_dur:
-            cfg["duration_col"] = pos_dur[0]
-        if not cfg.get("event_col") and events:
-            cfg["event_col"] = events[0]
+    # (shared with the validator so eligibility and execution always agree)
+    cfg = resolve_default_config(df, profile, model_id, cfg)
 
     # Strict pre-execution contract validation
     compat = validate_model_compatibility(df, profile, model_id, cfg)
@@ -1868,7 +1770,7 @@ def run_model(
         interpretation=interpretation,
     )
 
-    python_code = _generate_python_code(model_id, filename, cfg, resolved_params)
+    python_code = generate_python_code(model_id, filename, cfg, resolved_params, profile, source)
 
     result_payload = {
         "model_id": model_id,
