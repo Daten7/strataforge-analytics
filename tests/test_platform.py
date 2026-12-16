@@ -21,6 +21,10 @@ client = TestClient(app)
 
 
 def test_meta_catalog_and_governance():
+    health = client.get("/api/health")
+    assert health.status_code == 200
+    assert health.json()["status"] == "ok"
+
     meta = client.get("/api/meta")
     assert meta.status_code == 200
     assert len(meta.json()["samples"]) >= 7
@@ -29,7 +33,7 @@ def test_meta_catalog_and_governance():
     assert cat.status_code == 200
     cat_data = cat.json()
     assert cat_data["total_categories"] == 11
-    assert cat_data["total_models"] >= 55
+    assert cat_data["total_models"] == 62
 
     gov = client.get("/api/governance")
     assert gov.status_code == 200
@@ -113,12 +117,15 @@ def test_multiformat_ingestion_excel_json_parquet_docx_sqlite_and_pandas_py():
     r_txt = client.post(f"/api/datasets/{dd['dataset_id']}/reparse?docx_mode=text")
     assert r_txt.json()["modality"] == "text"
 
-    # SQLite (.sqlite)
-    with tempfile.NamedTemporaryFile(suffix=".sqlite") as tf:
-        conn = sqlite3.connect(tf.name)
-        df.to_sql("measurements", conn, index=False)
-        conn.close()
-        with open(tf.name, "rb") as f:
+    # SQLite (.sqlite) — use TemporaryDirectory so file handles are released cleanly on Windows
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = f"{tmpdir}/lab.sqlite"
+        conn = sqlite3.connect(db_path)
+        try:
+            df.to_sql("measurements", conn, index=False)
+        finally:
+            conn.close()
+        with open(db_path, "rb") as f:
             r = client.post("/api/upload", files={"file": ("lab.sqlite", f.read())})
         assert r.json()["valid"] is True
 
@@ -237,3 +244,37 @@ def test_execution_across_all_11_classifications_and_downloads():
     assert purge.status_code == 200
     assert purge.json()["purged"] is True
     assert client.get(f"/api/runs/{last_run_id}/download/csv").status_code == 404
+
+
+def test_target_excluded_from_features_and_empty_sqlite_rejected():
+    # Passing target_col inside feature_cols must never crash or leak target into features
+    housing = client.post("/api/samples/housing_regression").json()
+    ds_id = housing["dataset_id"]
+    r = client.post(
+        "/api/run",
+        json={
+            "dataset_id": ds_id,
+            "model_id": "linear_regression",
+            "config": {
+                "target_col": "sale_price_usd",
+                "feature_cols": ["sale_price_usd", "sqft", "bedrooms"],
+            },
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert "sale_price_usd" not in r.json()["config_used"]["feature_cols"]
+
+    # Empty SQLite database (no user tables) must fail cleanly without leaking/locking temp files
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = f"{tmpdir}/empty.sqlite"
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("CREATE TABLE _tmp (id INTEGER)")
+            conn.execute("DROP TABLE _tmp")
+            conn.commit()
+        finally:
+            conn.close()
+        with open(db_path, "rb") as f:
+            r_empty = client.post("/api/upload", files={"file": ("empty.sqlite", f.read())})
+        assert r_empty.status_code == 200
+        assert r_empty.json()["valid"] is False

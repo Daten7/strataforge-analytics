@@ -1,7 +1,7 @@
 /**
  * Main frontend controller for the Data Science Workbench.
  * Manages: Navigation, First-Visit Quick Guide, Local File Upload & Sample Loading,
- * 4-Layer Validation Display, 56-Model Explorer, Live Contract Validation,
+ * 4-Layer Validation Display, 62-Model Explorer, Live Contract Validation,
  * Model Execution, Scientific Charts, and Multi-Format Downloads.
  */
 (function () {
@@ -555,6 +555,8 @@
     colSec.innerHTML = "";
     const allCols = prof.columns.map((c) => c.name);
 
+    let rebuildFeatureChecklist = null;
+
     const addSelect = (key, label, options, defaultVal, hint) => {
       if (!options.length) return;
       STATE.currentConfig[key] = defaultVal || options[0];
@@ -569,6 +571,9 @@
       `;
       div.querySelector("select").addEventListener("change", (e) => {
         STATE.currentConfig[key] = e.target.value;
+        if (key === "target_col" && typeof rebuildFeatureChecklist === "function") {
+          rebuildFeatureChecklist();
+        }
         liveValidateSelectedModel();
       });
       colSec.appendChild(div);
@@ -605,33 +610,42 @@
     if (["regression", "classification", "clustering", "dimensionality_reduction", "anomaly_detection", "automl"].includes(cat.id) || model.id === "ols_econometrics") {
       const numericOnly = ["clustering", "dimensionality_reduction", "anomaly_detection"].includes(cat.id) || model.id === "ols_econometrics";
       const pool = numericOnly ? prof.numeric_cols : allCols;
-      const defaultSelected = pool.filter(
-        (c) =>
-          c !== STATE.currentConfig.target_col &&
-          !prof.constant_cols.includes(c) &&
-          !prof.id_like_cols.includes(c) &&
-          !prof.datetime_cols.includes(c)
-      );
-      STATE.currentConfig.feature_cols = defaultSelected.length ? defaultSelected : pool.filter((c) => c !== STATE.currentConfig.target_col);
-
       const fWrap = document.createElement("div");
       fWrap.className = "field-group";
-      fWrap.innerHTML = `<span class="field-label">Predictor Features (${STATE.currentConfig.feature_cols.length} selected)</span><div class="feature-checklist" id="cfg-feat-list"></div>`;
-      const fList = fWrap.querySelector("#cfg-feat-list");
-      pool.forEach((col) => {
-        if (col === STATE.currentConfig.target_col) return;
-        const lbl = document.createElement("label");
-        lbl.className = "checkbox-inline";
-        const checked = STATE.currentConfig.feature_cols.includes(col);
-        lbl.innerHTML = `<input type="checkbox" value="${escapeHtml(col)}" ${checked ? "checked" : ""} /> <span>${escapeHtml(col)}</span>`;
-        lbl.querySelector("input").addEventListener("change", () => {
-          STATE.currentConfig.feature_cols = [...fList.querySelectorAll("input:checked")].map((i) => i.value);
-          fWrap.querySelector(".field-label").textContent = `Predictor Features (${STATE.currentConfig.feature_cols.length} selected)`;
-          liveValidateSelectedModel();
-        });
-        fList.appendChild(lbl);
-      });
+      fWrap.innerHTML = `<span class="field-label">Predictor Features</span><div class="feature-checklist" id="cfg-feat-list"></div>`;
       colSec.appendChild(fWrap);
+
+      rebuildFeatureChecklist = () => {
+        const defaultSelected = pool.filter(
+          (c) =>
+            c !== STATE.currentConfig.target_col &&
+            !prof.constant_cols.includes(c) &&
+            !prof.id_like_cols.includes(c) &&
+            !prof.datetime_cols.includes(c)
+        );
+        STATE.currentConfig.feature_cols = defaultSelected.length
+          ? defaultSelected
+          : pool.filter((c) => c !== STATE.currentConfig.target_col);
+
+        const fList = fWrap.querySelector("#cfg-feat-list");
+        fList.innerHTML = "";
+        fWrap.querySelector(".field-label").textContent = `Predictor Features (${STATE.currentConfig.feature_cols.length} selected)`;
+        pool.forEach((col) => {
+          if (col === STATE.currentConfig.target_col) return;
+          const lbl = document.createElement("label");
+          lbl.className = "checkbox-inline";
+          const checked = STATE.currentConfig.feature_cols.includes(col);
+          lbl.innerHTML = `<input type="checkbox" value="${escapeHtml(col)}" ${checked ? "checked" : ""} /> <span>${escapeHtml(col)}</span>`;
+          lbl.querySelector("input").addEventListener("change", () => {
+            STATE.currentConfig.feature_cols = [...fList.querySelectorAll("input:checked")].map((i) => i.value);
+            fWrap.querySelector(".field-label").textContent = `Predictor Features (${STATE.currentConfig.feature_cols.length} selected)`;
+            liveValidateSelectedModel();
+          });
+          fList.appendChild(lbl);
+        });
+      };
+
+      rebuildFeatureChecklist();
     }
 
     // Hyperparameters
@@ -668,33 +682,39 @@
 
   async function liveValidateSelectedModel() {
     if (!STATE.dataset || !STATE.selectedModelId) return;
-    const resp = await fetch("/api/validate-model", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        dataset_id: STATE.dataset.dataset_id,
-        model_id: STATE.selectedModelId,
-        config: STATE.currentConfig,
-      }),
-    });
-    const res = await resp.json();
     const box = $("cfg-compat-box");
     const runBtn = $("btn-run-model");
+    try {
+      const resp = await fetch("/api/validate-model", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          dataset_id: STATE.dataset.dataset_id,
+          model_id: STATE.selectedModelId,
+          config: STATE.currentConfig,
+        }),
+      });
+      const res = await safeJson(resp);
 
-    if (res.compatible) {
-      box.className = "compat-box is-ready";
-      const extras = [...(res.warnings || []), ...(res.leakage_alerts || [])];
-      box.innerHTML = `
-        <strong>Contract Validated — Ready to Run</strong>
-        ${extras.length ? `<ul>${extras.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul>` : "<div>All data preconditions satisfied under Leakage Guard.</div>"}
-      `;
-      runBtn.disabled = false;
-    } else {
+      if (res.compatible) {
+        box.className = "compat-box is-ready";
+        const extras = [...(res.warnings || []), ...(res.leakage_alerts || [])];
+        box.innerHTML = `
+          <strong>Contract Validated — Ready to Run</strong>
+          ${extras.length ? `<ul>${extras.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul>` : "<div>All data preconditions satisfied under Leakage Guard.</div>"}
+        `;
+        runBtn.disabled = false;
+      } else {
+        box.className = "compat-box is-incompat";
+        box.innerHTML = `
+          <strong>Incompatible Configuration</strong>
+          <ul>${(res.reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>
+        `;
+        runBtn.disabled = true;
+      }
+    } catch (err) {
       box.className = "compat-box is-incompat";
-      box.innerHTML = `
-        <strong>Incompatible Configuration</strong>
-        <ul>${(res.reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>
-      `;
+      box.innerHTML = `<strong>Validation Request Failed</strong><div>${escapeHtml(err.message)}</div>`;
       runBtn.disabled = true;
     }
   }
@@ -719,10 +739,7 @@
           params: STATE.currentParams,
         }),
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        throw new Error(data.detail || "Model run failed.");
-      }
+      const data = await safeJson(resp);
       STATE.lastRun = data;
       setWorkflowStep(4);
       renderResults(data);
@@ -866,16 +883,20 @@
 
     // Session purge (Right to Immediate Erasure)
     $("btn-purge-session").addEventListener("click", async () => {
-      const resp = await fetch("/api/session/purge", { method: "DELETE" });
-      const res = await resp.json();
-      STATE.dataset = null;
-      STATE.selectedModelId = null;
-      STATE.lastRun = null;
-      $("panel-validation").hidden = true;
-      $("panel-modeling").hidden = true;
-      $("panel-results").hidden = true;
-      setWorkflowStep(1);
-      showToast(res.message || "Session data erased.");
+      try {
+        const resp = await fetch("/api/session/purge", { method: "DELETE" });
+        const res = await safeJson(resp);
+        STATE.dataset = null;
+        STATE.selectedModelId = null;
+        STATE.lastRun = null;
+        $("panel-validation").hidden = true;
+        $("panel-modeling").hidden = true;
+        $("panel-results").hidden = true;
+        setWorkflowStep(1);
+        showToast(res.message || "Session data erased.");
+      } catch (err) {
+        showToast(`Session purge failed: ${err.message}`);
+      }
     });
 
     // File input & drag-and-drop

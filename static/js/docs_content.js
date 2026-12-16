@@ -12,6 +12,7 @@ window.renderDocumentation = function renderDocumentation(container) {
       <a href="#doc-leakage">5. Leakage Guard &amp; Data Cascades</a>
       <a href="#doc-exports">6. Exporting Results &amp; Code</a>
       <a href="#doc-troubleshooting">7. Fixing Common Errors</a>
+      <a href="#doc-stack">8. Technology Stack &amp; System Limits</a>
     </nav>
 
     <article class="docs-article">
@@ -154,6 +155,16 @@ window.renderDocumentation = function renderDocumentation(container) {
         <li><strong>"Requires categorical target with 2–25 classes":</strong> Your chosen target column is continuous (too many unique numbers). Switch to a <em>Regression</em> model or bin your target into categories.</li>
         <li><strong>"Pickle files blocked":</strong> For security, export pandas DataFrames with <code>df.to_parquet("data.parquet")</code> or <code>df.to_csv("data.csv", index=False)</code> instead of <code>.pkl</code>.</li>
         <li><strong>"No frequent itemsets found":</strong> In Apriori / FP-Growth, lower the <em>Min Support</em> parameter (e.g., from 0.15 to 0.05) and re-run.</li>
+      </ul>
+
+      <h2 id="doc-stack">8. Technology Stack &amp; System Limits</h2>
+      <p>StrataForge runs locally with a scientific Python backend and a zero-build-step browser interface:</p>
+      <ul>
+        <li><strong>Backend &amp; API:</strong> Python 3.10+, FastAPI, Uvicorn (ASGI), and Pydantic (interactive OpenAPI docs available at <code>/docs</code>).</li>
+        <li><strong>Frontend &amp; Charts:</strong> Vanilla HTML5, CSS3, ES6+ JavaScript, and a custom zero-dependency HiDPI HTML5 Canvas scientific charting engine.</li>
+        <li><strong>Data Ingestion:</strong> <code>pandas</code>, <code>numpy</code>, <code>pyarrow</code>, <code>openpyxl</code>, <code>xlrd</code>, <code>python-docx</code>, <code>pypdf</code>, <code>chardet</code>, and Python stdlib <code>sqlite3</code> / <code>ast</code>.</li>
+        <li><strong>Modeling &amp; Statistics:</strong> <code>scikit-learn</code>, <code>xgboost</code>, <code>lightgbm</code>, <code>statsmodels</code>, <code>scipy</code>, <code>lifelines</code>, and <code>mlxtend</code>.</li>
+        <li><strong>Operational Limits:</strong> Uploads are capped at <strong>50 MB per file</strong>. Uploaded datasets and model runs are kept strictly in ephemeral server memory (never written to an external database) and are cleared on server restart or when you click <strong>Purge Data</strong>.</li>
       </ul>
     </article>
   `;

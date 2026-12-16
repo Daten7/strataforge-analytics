@@ -138,6 +138,18 @@ def _ingest_bytes(
     }
 
 
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
+
+@app.get("/api/health")
+def api_health() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": BRAND["name"],
+        "version": BRAND["version"],
+    }
+
+
 @app.get("/api/meta")
 def api_meta() -> Dict[str, Any]:
     return {
@@ -164,7 +176,8 @@ async def api_upload(
     sheet_name: Optional[str] = Form(None),
     docx_mode: str = Form("auto"),
 ) -> JSONResponse:
-    raw = await file.read()
+    # Read at most MAX_UPLOAD_BYTES + 1 byte so oversized files are rejected cleanly without unbounded RAM use
+    raw = await file.read(MAX_UPLOAD_BYTES + 1)
     filename = file.filename or "uploaded_file"
     payload = _ingest_bytes(filename, raw, sheet_name=sheet_name, docx_mode=docx_mode)
     return JSONResponse(content=payload, status_code=200)

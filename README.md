@@ -31,6 +31,34 @@ A research-grounded, leakage-guarded data science platform where users upload lo
   - Simple & Advanced plain-language Documentation.
   - Built-in Terms & Conditions, User Rights & Responsibilities, PII Scanner, AI Disclaimers, and one-click Session Data Purge.
 
+## Technology Stack
+
+StrataForge is intentionally built with a lightweight, zero-build-step frontend and a scientific Python backend:
+
+| Layer | Technologies Used | Purpose |
+| --- | --- | --- |
+| **Backend & Web API** | Python 3.10+, **FastAPI**, **Uvicorn** (ASGI), **Pydantic**, `python-multipart` | REST API, static UI hosting, request schema validation, multipart uploads, OpenAPI docs (`/docs`) |
+| **Frontend & UI** | **HTML5**, **CSS3** (custom design tokens), **Vanilla JavaScript (ES6+)** | Zero-bundler single-page workbench (no Node.js / React / build step required) |
+| **Data Visualization** | Custom HiDPI **HTML5 Canvas** engine (`static/js/charts.js`) | Zero-dependency diagnostic charts (scatter, residual, ROC, confusion matrix, heatmaps, bar, multi-line, forecast) |
+| **Typography** | Google Fonts (`Newsreader`, `Plus Jakarta Sans`, `IBM Plex Mono`) with system fallbacks | Editorial scientific UI styling |
+| **Data Ingestion & Parsing** | `pandas`, `numpy`, `pyarrow`, `openpyxl`, `xlrd`, `python-docx`, `pypdf`, `chardet`, stdlib `sqlite3` / `ast` / `zipfile` | 4-layer binary signature verification, multi-format parsing, encoding detection, static Python AST extraction |
+| **ML, Statistics & Modeling** | `scikit-learn`, `xgboost`, `lightgbm`, `statsmodels`, `scipy`, `lifelines`, `mlxtend` | 62 executable models across 11 scientific classifications inside leak-free pipelines |
+| **Testing & Packaging** | `pytest`, `httpx` (via FastAPI `TestClient`), PEP 621 `pyproject.toml`, `requirements.txt` | Automated end-to-end API, validation, and model execution test suite |
+
+## Architecture & Data Flow
+
+```text
+Browser UI (HTML5 / CSS3 / Vanilla JS / Canvas Charts)
+        │  HTTP JSON & multipart/form-data
+        ▼
+FastAPI Server (app/main.py, served by Uvicorn via run.py)
+  ├── 4-Layer Validator (app/validator.py)   → Magic bytes, parsing, PII/Data Cascade audit, Data Contracts
+  ├── Model Catalog (app/models_catalog.py)  → 11 classifications, 62 model specs & preconditions
+  ├── Execution Engine (app/engine.py)       → Train-only pipelines, chronological splits, Model Cards, Python export
+  ├── Exporters (app/exports.py)             → CSV, HTML executive report, JSON, Markdown Model Card, Python script
+  └── Ephemeral In-Memory Session Store      → Active datasets & runs in RAM (zero external DB; instant Purge Data)
+```
+
 ## Prerequisites
 
 - **Python 3.10+** (*Python 3.10–3.12 recommended* so scientific packages such as `scipy`, `pyarrow`, `xgboost`, and `lightgbm` install from prebuilt wheels without compiling from source).
@@ -232,6 +260,7 @@ Open **`http://localhost:8000`** in your browser.
 - **Stop the server:** Press `Ctrl + C` in the terminal.
 - **Exit the virtual environment:** Run `deactivate`.
 - **Restart later:** You do not need to reinstall packages. Just navigate into the project folder, reactivate `.venv`, and run `python run.py`.
+- **Interactive API Docs & Health Check:** While running, FastAPI exposes interactive Swagger UI at `http://localhost:8000/docs` and a health check at `http://localhost:8000/api/health`.
 - **Custom Host & Port:** By default, `run.py` binds to `HOST=0.0.0.0` and `PORT=8000`. Override them if port `8000` is busy or if you want to restrict access strictly to localhost (`127.0.0.1`):
   - **Windows (PowerShell):**
     ```powershell
@@ -245,6 +274,37 @@ Open **`http://localhost:8000`** in your browser.
     ```bash
     HOST=127.0.0.1 PORT=8080 python run.py
     ```
+
+## Supported Formats & Built-in Sample Datasets
+
+- **Supported Formats (17 extensions):** `.csv`, `.tsv`, `.xlsx`, `.xlsm`, `.xls`, `.json`, `.jsonl`, `.ndjson`, `.parquet`, `.feather`, `.docx` *(table or text-corpus extraction)*, `.pdf`, `.txt`, `.md`, `.py` *(safe static AST extraction of inline `pd.DataFrame({...})`)*, `.sqlite`, `.db`.
+- **Explicitly Blocked Formats (security):** `.pkl`, `.pickle`, `.exe`, `.sh`, `.bat`, `.dll`, `.zip` *(extract archives before uploading individual files)*.
+- **Built-in Sample Datasets (7):**
+  1. `housing_regression` — Urban Housing Market (`.csv`)
+  2. `customer_churn` — Telecom Customer Churn (`.csv`)
+  3. `retail_timeseries` — Monthly Retail Revenue (`.csv`)
+  4. `research_abstracts_nlp` — Scientific Abstracts Corpus (`.csv`)
+  5. `market_basket` — Grocery Market Baskets (`.csv`)
+  6. `clinical_survival` — Clinical Retention & Survival (`.csv`)
+  7. `pandas_script_sample` — Python Pandas DataFrame Script (`.py`)
+
+## REST API Reference
+
+Interactive OpenAPI documentation is available at `http://localhost:8000/docs` while running.
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| `GET` | `/api/health` | Health check returning service status and version |
+| `GET` | `/api/meta` | Platform brand metadata, supported/blocked formats, and built-in sample catalog |
+| `GET` | `/api/catalog` | Full taxonomy of 11 classifications and 62 model specifications |
+| `GET` | `/api/governance` | Terms, user rights & responsibilities, and peer-reviewed literature citations |
+| `POST` | `/api/upload` | Upload and run 4-layer validation on a local dataset (optional `sheet_name`, `docx_mode`) |
+| `POST` | `/api/datasets/{dataset_id}/reparse` | Switch Excel sheet, SQLite table, or Word `.docx` table/text extraction mode |
+| `POST` | `/api/samples/{sample_id}` | Load and validate one of the 7 built-in sample datasets |
+| `POST` | `/api/validate-model` | Evaluate per-model Data Contract compatibility and Leakage Guard alerts |
+| `POST` | `/api/run` | Execute a validated model and return metrics, charts, Model Card, Leakage Audit, and Python code |
+| `GET` | `/api/runs/{run_id}/download/{fmt}` | Export run outputs (`fmt`: `csv`, `html`, `json`, `modelcard`, or `python`) |
+| `DELETE` | `/api/session/purge` | Immediately erase all in-memory datasets and model runs (Right to Erasure) |
 
 ## Running Tests
 
@@ -271,6 +331,14 @@ Or invoke `pytest` directly from the virtual environment without activating:
 | **Linux** | `libgomp.so.1: cannot open shared object file` | Install OpenMP (`libgomp1` on Ubuntu/Debian, `libgomp` on Fedora/RHEL, `gcc-libs` on Arch). |
 | **All OS** | `Address already in use` on port `8000` | Start the server on a different port (see [Everyday Usage & Configuration](#everyday-usage--configuration)). |
 
+## Security, Privacy & Known Limitations
+
+- **Ephemeral In-Memory Storage:** Datasets and model runs live strictly in server RAM (`DATASETS` and `RUNS`) for single-session local/team use. All session data is cleared automatically when the server restarts or immediately via **Purge Data** (`DELETE /api/session/purge`).
+- **File-Size Limit:** Uploads are capped at **50 MB per file** (enforced both during upload buffering and Layer-1 validation).
+- **Safe Script Inspection:** `.py` files are parsed exclusively via Python's static `ast` module — arbitrary code is never executed, and `.pkl`/`.pickle`/executable uploads are rejected upfront.
+- **Network Binding:** `run.py` defaults to `HOST=0.0.0.0` (reachable on your local network). Set `HOST=127.0.0.1` when you only want loopback access from your own machine.
+- **No Built-In Authentication:** StrataForge is designed for local or trusted internal sessions; place it behind an authenticating reverse proxy if deploying to shared infrastructure.
+
 ## Documentation & Project Structure
 
 - **[`docs/LITERATURE_REVIEW_AND_GOVERNANCE.md`](docs/LITERATURE_REVIEW_AND_GOVERNANCE.md)** — Peer-reviewed literature foundation (Data Cascades, Leakage Guard, Schema Validation, Model Cards, Datasheets) and legal/regulatory governance rationale.
@@ -279,9 +347,15 @@ Or invoke `pytest` directly from the virtual environment without activating:
 ```text
 strataforge-analytics/
 ├── app/                   # FastAPI backend, 4-layer validator, 62-model engine, exports & governance
-├── static/                # Frontend web UI, charts, and in-app plain-language documentation
+├── static/                # Zero-build frontend UI, HiDPI Canvas charts, and in-app documentation
 ├── docs/                  # Research literature review & governance documentation
 ├── tests/                 # End-to-end automated test suite (pytest)
-├── requirements.txt       # Python dependencies
+├── pyproject.toml         # PEP 621 project metadata, Python constraint & pytest config
+├── requirements.txt       # Pinned minimum Python dependencies
+├── LICENSE                # MIT License
 └── run.py                 # Local server entry point (HOST / PORT configurable)
 ```
+
+## License
+
+Released under the [MIT License](LICENSE).
