@@ -19,6 +19,11 @@ import os
 
 # Use a throwaway accounts database for the test run (must be set before app import)
 os.environ.setdefault("STRATAFORGE_AUTH_DB", os.path.join(tempfile.mkdtemp(prefix="sf_auth_"), "auth.db"))
+# The suite runs far more models per minute than a person would; per-account rate
+# limits are exercised by their own tests below
+os.environ.setdefault("STRATAFORGE_RUNS_PER_MINUTE", "100000")
+os.environ.setdefault("STRATAFORGE_UPLOADS_PER_MINUTE", "100000")
+os.environ.setdefault("STRATAFORGE_CONCURRENT_RUNS_PER_USER", "100")
 
 from app.main import AUTH, app  # noqa: E402
 
@@ -757,7 +762,7 @@ def test_api_requires_sign_in():
     ]:
         r = getattr(anon, method)(path)
         assert r.status_code == 401, (path, r.status_code)
-    assert anon.get("/api/auth/me").json() == {"authenticated": False}
+    assert anon.get("/api/auth/me").json() == {"authenticated": False, "signup_enabled": True}
     r = anon.post("/api/upload", files={"file": ("a.csv", b"a,b\n1,2\n")})
     assert r.status_code == 401
     # A made-up cookie is not a session
@@ -956,3 +961,198 @@ def test_manage_users_cli(tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     assert manage_users.main(["list"]) == 0
     assert "DISABLED" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Self sign-up (no approval step)
+# ---------------------------------------------------------------------------
+
+def _fresh_ip_client(ip: str) -> TestClient:
+    return TestClient(app, client=(ip, 50000))
+
+
+def test_anyone_can_sign_up_and_use_the_platform_at_once():
+    c = _fresh_ip_client("10.1.0.1")
+    r = c.post("/api/auth/register", json={"username": "Self.Starter", "password": "my brand new passphrase"})
+    assert r.status_code == 200, r.text
+    me = r.json()
+    # Usable immediately: no approval, no forced password change, ordinary role
+    assert me["authenticated"] and me["username"] == "self.starter" and me["role"] == "user"
+    assert me["must_change_password"] is False
+    assert c.get("/api/catalog").status_code == 200
+    ds = c.post("/api/samples/housing_regression").json()["dataset_id"]
+    assert c.post("/api/run", json={"dataset_id": ds, "model_id": "linear_regression"}).status_code == 200
+    # Cannot reach administration
+    assert c.get("/api/admin/users").status_code == 403
+    # Recorded in the audit log
+    events = client.get("/api/admin/audit?username=self.starter").json()["events"]
+    assert "account_registered" in [e["event"] for e in events]
+
+
+def test_sign_up_cannot_grant_admin_or_take_existing_names():
+    c = _fresh_ip_client("10.1.0.2")
+    r = c.post("/api/auth/register", json={"username": "sneaky-admin", "password": "another long passphrase", "role": "admin"})
+    assert r.status_code == 200 and r.json()["role"] == "user"
+    assert AUTH.get_user("sneaky-admin")["role"] == "user"
+    taken = c.post("/api/auth/register", json={"username": "tester", "password": "another long passphrase"})
+    assert taken.status_code == 400
+    assert c.post("/api/auth/register", json={"username": "weak-one", "password": "short"}).status_code == 400
+    assert c.post("/api/auth/register", json={"username": "x", "password": "another long passphrase"}).status_code == 400
+
+
+def test_admins_can_still_disable_and_delete_self_registered_accounts():
+    c = _fresh_ip_client("10.1.0.3")
+    c.post("/api/auth/register", json={"username": "troublemaker", "password": "troublesome passphrase"})
+    assert client.post("/api/admin/users/troublemaker/status", json={"active": False}).status_code == 200
+    assert c.get("/api/catalog").status_code == 401
+    assert client.delete("/api/admin/users/troublemaker").status_code == 200
+    assert AUTH.get_user("troublemaker") is None
+
+
+def test_sign_ups_are_rate_limited_per_address_and_can_be_turned_off(monkeypatch):
+    c = _fresh_ip_client("10.9.9.9")
+    for i in range(AUTH.signups.per_hour):
+        assert c.post("/api/auth/register", json={"username": f"bulk{i}", "password": "bulk account passphrase"}).status_code == 200
+    r = c.post("/api/auth/register", json={"username": "bulk-extra", "password": "bulk account passphrase"})
+    assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
+    assert AUTH.get_user("bulk-extra") is None
+    # Another address is unaffected
+    assert _fresh_ip_client("10.9.9.10").post(
+        "/api/auth/register", json={"username": "bulk-other", "password": "bulk account passphrase"}
+    ).status_code == 200
+
+    monkeypatch.setenv("STRATAFORGE_ALLOW_SIGNUP", "0")
+    off = _fresh_ip_client("10.9.9.11")
+    assert off.post("/api/auth/register", json={"username": "closed-door", "password": "bulk account passphrase"}).status_code == 403
+    assert off.get("/api/auth/me").json() == {"authenticated": False, "signup_enabled": False}
+
+
+# ---------------------------------------------------------------------------
+# Security hardening: resource limits, rate limits, headers, password policy
+# ---------------------------------------------------------------------------
+
+def _xlsx_bomb(rows: int) -> bytes:
+    """A tiny .xlsx whose single sheet unpacks to `rows` x 10 cells."""
+    row = "<row>" + "<c><v>1</v></c>" * 10 + "</row>"
+    ns = "http://schemas.openxmlformats.org/"
+    parts = {
+        "[Content_Types].xml": f'<?xml version="1.0"?><Types xmlns="{ns}package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+        "_rels/.rels": f'<?xml version="1.0"?><Relationships xmlns="{ns}package/2006/relationships"><Relationship Id="rId1" '
+        f'Type="{ns}officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml": f'<?xml version="1.0"?><workbook xmlns="{ns}spreadsheetml/2006/main" xmlns:r="{ns}officeDocument/2006/relationships">'
+        '<sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels": f'<?xml version="1.0"?><Relationships xmlns="{ns}package/2006/relationships"><Relationship Id="rId1" '
+        f'Type="{ns}officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+        "xl/worksheets/sheet1.xml": f'<?xml version="1.0"?><worksheet xmlns="{ns}spreadsheetml/2006/main"><sheetData>'
+        + row * rows + "</sheetData></worksheet>",
+    }
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_decompression_bombs_are_rejected_before_parsing():
+    import time as _time
+
+    bomb = _xlsx_bomb(200_000)  # ~120 KB that unpacks to 32 MB of sheet XML
+    assert len(bomb) < 200_000
+    t = _time.time()
+    r = client.post("/api/upload", files={"file": ("bomb.xlsx", bomb)}).json()
+    assert r["valid"] is False and _time.time() - t < 5
+    assert any(c["layer"] == "Resource Limits" and c["status"] == "fail" for c in r["layer_checks"])
+
+    # Ordinary, highly repetitive workbooks are still accepted
+    df = pd.DataFrame({"flag": ["yes"] * 5000, "zero": [0] * 5000, "x": np.arange(5000) % 3})
+    buf = io.BytesIO()
+    df.to_excel(buf, index=False, engine="openpyxl")
+    assert client.post("/api/upload", files={"file": ("plain.xlsx", buf.getvalue())}).json()["valid"] is True
+
+
+def test_parquet_and_cell_limits(monkeypatch):
+    import app.validator as validator
+
+    monkeypatch.setattr(validator, "MAX_CELLS", 1000)
+    df = pd.DataFrame({"a": np.zeros(600), "b": np.zeros(600)})  # 1,200 cells
+    buf = io.BytesIO()
+    df.to_parquet(buf, index=False)
+    r = client.post("/api/upload", files={"file": ("big.parquet", buf.getvalue())}).json()
+    assert r["valid"] is False and "processing limit" in r["errors"][0]
+    r = client.post("/api/upload", files={"file": ("big.csv", df.to_csv(index=False).encode())}).json()
+    assert r["valid"] is False and "cell" in r["errors"][0]
+
+
+def test_oversized_request_bodies_are_refused_before_reading():
+    r = client.post(
+        "/api/validate-model",
+        content=b'{"dataset_id": "' + b"x" * (2 * 1024 * 1024) + b'"}',
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 413
+    from app.main import MAX_UPLOAD_BODY
+
+    r = client.post("/api/upload", content=b"0", headers={"content-length": str(MAX_UPLOAD_BODY + 1), "content-type": "multipart/form-data; boundary=x"})
+    assert r.status_code == 413
+
+
+def test_expensive_actions_are_rate_limited_per_account(monkeypatch):
+    from app.auth import RateLimiter
+
+    monkeypatch.setattr(AUTH, "run_limiter", RateLimiter(per_minute=3, max_concurrent=2))
+    monkeypatch.setattr(AUTH, "upload_limiter", RateLimiter(per_minute=2))
+    heavy = signed_in_client("heavy-user")
+    other = signed_in_client("other-user")
+    ds = heavy.post("/api/samples/housing_regression").json()["dataset_id"]
+    heavy.post("/api/samples/housing_regression")
+    r = heavy.post("/api/samples/housing_regression")
+    assert r.status_code == 429 and "Retry-After" in r.headers
+    for _ in range(3):
+        assert heavy.post("/api/run", json={"dataset_id": ds, "model_id": "linear_regression"}).status_code == 200
+    assert heavy.post("/api/run", json={"dataset_id": ds, "model_id": "linear_regression"}).status_code == 429
+    # Limits are per account: someone else is unaffected
+    assert other.post("/api/samples/housing_regression").status_code == 200
+
+    limiter = RateLimiter(per_minute=100, max_concurrent=2)
+    assert limiter.acquire("u") == 0 and limiter.acquire("u") == 0
+    assert limiter.acquire("u") > 0  # third concurrent run refused
+    limiter.release("u")
+    assert limiter.acquire("u") == 0
+
+
+def test_simultaneous_sign_ins_per_account_are_capped():
+    first = signed_in_client("many-tabs")
+    ds = first.post("/api/samples/housing_regression").json()["dataset_id"]
+    others = [signed_in_client("many-tabs") for _ in range(AUTH.max_signins_per_user)]
+    # The oldest sign-in was ended to make room, and its data erased
+    assert first.get("/api/catalog").status_code == 401
+    assert all(c.get("/api/catalog").status_code == 200 for c in others)
+    from app.main import STORE
+
+    with STORE._lock:
+        assert not any(ds in s.datasets for s in STORE._sessions.values())
+
+
+def test_security_headers_restrict_scripts_and_framing():
+    page = client.get("/")
+    csp = page.headers["content-security-policy"]
+    assert "script-src 'self'" in csp and "frame-ancestors 'none'" in csp and "object-src 'none'" in csp
+    assert page.headers["x-frame-options"] == "DENY"
+    # The page relies on no inline scripts or inline event handlers, which the policy would block
+    html_text = page.text
+    assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html_text)
+    assert not re.search(r"\son[a-z]+\s*=", html_text)
+    assert "no-store" in client.get("/api/auth/me").headers["cache-control"]
+
+
+def test_common_and_all_digit_passwords_are_refused():
+    from app.auth import AuthError, check_password_policy
+
+    for weak in ("password1234", "123456789012", "qwertyuiop12", "Password1234", "zzzzzzzzzzzz"):
+        with pytest.raises(AuthError):
+            check_password_policy(weak, "someone")
+    check_password_policy("violet harbor lantern", "someone")

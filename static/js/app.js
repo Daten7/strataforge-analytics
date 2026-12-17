@@ -138,15 +138,55 @@
   function showLogin(message) {
     document.body.classList.add("is-locked");
     $("password-form").hidden = true;
+    $("register-form").hidden = true;
     $("login-form").hidden = false;
     showAuthError("login-error", message || "");
     $("login-password").value = "";
     setTimeout(() => ($("login-username").value ? $("login-password") : $("login-username")).focus(), 0);
   }
 
+  function showRegister() {
+    document.body.classList.add("is-locked");
+    $("login-form").hidden = true;
+    $("password-form").hidden = true;
+    $("register-form").hidden = false;
+    showAuthError("register-error", "");
+    setTimeout(() => $("reg-username").focus(), 0);
+  }
+
+  async function submitRegister(e) {
+    e.preventDefault();
+    const password = $("reg-password").value;
+    if (password.length < 12) return showAuthError("register-error", "The password must be at least 12 characters long.");
+    if (password !== $("reg-confirm").value) return showAuthError("register-error", "The two passwords do not match.");
+    const btn = $("btn-register");
+    btn.disabled = true;
+    showAuthError("register-error", "");
+    try {
+      const resp = await fetch("/api/auth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: $("reg-username").value.trim(), password }),
+      });
+      const data = await safeJson(resp);
+      ["reg-password", "reg-confirm"].forEach((id) => ($(id).value = ""));
+      if (STATE.appLoaded) {
+        window.location.reload();
+        return;
+      }
+      await enterApp(data);
+      showToast(`Welcome, ${data.username}! Your account is ready.`);
+    } catch (err) {
+      showAuthError("register-error", err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
   function showPasswordForm(forced) {
     document.body.classList.add("is-locked");
     $("login-form").hidden = true;
+    $("register-form").hidden = true;
     $("password-form").hidden = false;
     $("password-form").dataset.forced = forced ? "1" : "";
     $("password-form-title").textContent = forced ? "Choose a new password" : "Change your password";
@@ -242,6 +282,9 @@
 
   function bindAuthEvents() {
     $("login-form").addEventListener("submit", submitLogin);
+    $("register-form").addEventListener("submit", submitRegister);
+    $("btn-show-register").addEventListener("click", showRegister);
+    $("btn-show-login").addEventListener("click", () => showLogin(""));
     $("password-form").addEventListener("submit", submitPasswordChange);
     $("btn-password-signout").addEventListener("click", signOut);
     $("btn-password-cancel").addEventListener("click", () => {
@@ -401,7 +444,10 @@
     try {
       const resp = await nativeFetch("/api/auth/me");
       if (resp.ok) me = await resp.json();
-      if (me && !me.authenticated) me = null;
+      if (me && !me.authenticated) {
+        $("signup-prompt").hidden = me.signup_enabled === false;
+        me = null;
+      }
     } catch {
       me = null;
     }

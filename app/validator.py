@@ -48,6 +48,88 @@ SUPPORTED_EXTENSIONS = {
     ".db": "SQLite Relational Database (Tabular)",
 }
 
+def _env_mb(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, default))
+        return (value if value > 0 else default) * 1024 * 1024
+    except ValueError:
+        return default * 1024 * 1024
+
+
+def _env_count(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, default))
+        return value if value > 0 else default
+    except ValueError:
+        return default
+
+
+# Resource limits against "decompression bomb" uploads: a few hundred KB of compressed
+# Excel/Word/Parquet can expand to gigabytes and exhaust the server's memory.
+MAX_UNPACKED_BYTES = _env_mb("STRATAFORGE_MAX_UNPACKED_MB", 300)
+MAX_COMPRESSION_RATIO = 100
+MAX_CELLS = _env_count("STRATAFORGE_MAX_CELLS", 30_000_000)
+MAX_PDF_PAGES = _env_count("STRATAFORGE_MAX_PDF_PAGES", 1000)
+MAX_PY_BYTES = 5 * 1024 * 1024
+ZIP_BASED_EXTENSIONS = (".xlsx", ".xlsm", ".docx")
+
+
+def _check_expansion(ext: str, raw: bytes) -> Optional[str]:
+    """Return an error message if the file would expand to an unsafe size, else None."""
+    if ext in ZIP_BASED_EXTENSIONS:
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                infos = zf.infolist()
+        except zipfile.BadZipFile:
+            return None  # the parser reports the corrupt file itself
+        unpacked = sum(i.file_size for i in infos)
+        packed = sum(i.compress_size for i in infos) or 1
+        if unpacked > MAX_UNPACKED_BYTES:
+            return (
+                f"File unpacks to {unpacked // (1024 * 1024)} MB, above the "
+                f"{MAX_UNPACKED_BYTES // (1024 * 1024)} MB processing limit. Split it or export the data as .csv or .parquet."
+            )
+        if unpacked > 10 * 1024 * 1024 and unpacked / packed > MAX_COMPRESSION_RATIO:
+            return "File is compressed far beyond normal documents (possible decompression bomb) and was rejected."
+    elif ext == ".parquet":
+        import pyarrow.parquet as pq
+
+        try:
+            meta = pq.ParquetFile(io.BytesIO(raw)).metadata
+        except Exception:
+            return None
+        cells = meta.num_rows * max(meta.num_columns, 1)
+        unpacked = sum(meta.row_group(i).total_byte_size for i in range(meta.num_row_groups))
+        if cells > MAX_CELLS or unpacked > MAX_UNPACKED_BYTES:
+            return (
+                f"Parquet file holds {meta.num_rows:,} rows x {meta.num_columns} columns "
+                f"({unpacked // (1024 * 1024)} MB uncompressed), above the processing limit."
+            )
+    elif ext == ".feather":
+        import pyarrow.ipc as ipc
+
+        try:
+            reader = ipc.open_file(io.BytesIO(raw))
+        except Exception:
+            return None  # Feather v1 files are uncompressed, so their size is already bounded
+        cells = 0
+        for i in range(reader.num_record_batches):
+            batch = reader.get_batch(i)  # decompressed one batch at a time
+            cells += batch.num_rows * max(batch.num_columns, 1)
+            if cells > MAX_CELLS:
+                return f"Feather file holds more than {MAX_CELLS:,} cells, above the processing limit."
+    elif ext == ".pdf":
+        try:
+            pages = len(PdfReader(io.BytesIO(raw)).pages)
+        except Exception:
+            return None
+        if pages > MAX_PDF_PAGES:
+            return f"PDF has {pages:,} pages, above the {MAX_PDF_PAGES:,}-page processing limit."
+    elif ext == ".py" and len(raw) > MAX_PY_BYTES:
+        return "Python scripts are limited to 5 MB. Save the data as .csv or .parquet instead."
+    return None
+
+
 BLOCKED_UNSAFE_EXTENSIONS = {
     ".pkl": "Python pickle files can execute arbitrary code upon deserialization (unsafe). Export your pandas DataFrame to .parquet, .csv, or .json instead.",
     ".pickle": "Python pickle files pose a remote code execution risk. Export to .parquet, .csv, or .json instead.",
@@ -357,6 +439,13 @@ def parse_uploaded_file(
         result["errors"].append(magic_msg)
         return result
 
+    # Layer 1C: expansion limits (decompression bombs, oversized documents)
+    expansion_error = _check_expansion(ext, raw)
+    if expansion_error:
+        result["layer_checks"].append({"layer": "Resource Limits", "status": "fail", "detail": expansion_error})
+        result["errors"].append(expansion_error)
+        return result
+
     # Layer 2: Format-specific content parsing
     df: Optional[pd.DataFrame] = None
     try:
@@ -574,6 +663,12 @@ def parse_uploaded_file(
     if df is None or df.empty or len(df.columns) == 0:
         err_msg = "Parsed file produced 0 usable rows or 0 columns. Verify the file has data beneath its headers."
         result["layer_checks"].append({"layer": "Content & Language Structure", "status": "fail", "detail": err_msg})
+        result["errors"].append(err_msg)
+        return result
+
+    if df.size > MAX_CELLS:
+        err_msg = f"Dataset has {df.size:,} cells, above the {MAX_CELLS:,}-cell processing limit."
+        result["layer_checks"].append({"layer": "Resource Limits", "status": "fail", "detail": err_msg})
         result["errors"].append(err_msg)
         return result
 
