@@ -427,3 +427,124 @@ def test_generated_script_runs_and_reproduces_metrics(tmp_path, sample_id, model
             assert abs(float(m.group(2)) - expected) <= 1e-3 * max(1.0, abs(expected)), line
             compared += 1
     assert compared >= 1, f"script reported none of the run's metrics:\n{proc.stdout}"
+
+
+# ---------------------------------------------------------------------------
+# Session isolation, network defaults, forecast intervals, and recommendations
+# ---------------------------------------------------------------------------
+
+import warnings
+
+from app.session_store import SESSION_COOKIE, SessionStore
+
+
+def test_sessions_are_isolated_between_browsers():
+    alice, bob = TestClient(app), TestClient(app)
+    ds = alice.post("/api/samples/housing_regression").json()["dataset_id"]
+    run_id = alice.post("/api/run", json={"dataset_id": ds, "model_id": "linear_regression"}).json()["run_id"]
+
+    # Bob cannot see, run on, re-parse or download Alice's data
+    assert bob.post("/api/validate-model", json={"dataset_id": ds, "model_id": "pca"}).status_code == 404
+    assert bob.post("/api/run", json={"dataset_id": ds, "model_id": "pca"}).status_code == 404
+    assert bob.post(f"/api/datasets/{ds}/reparse").status_code == 404
+    assert bob.get(f"/api/runs/{run_id}/download/csv").status_code == 404
+
+    # Bob's purge erases nothing of Alice's
+    assert bob.delete("/api/session/purge").json()["datasets_removed"] == 0
+    assert alice.get(f"/api/runs/{run_id}/download/csv").status_code == 200
+
+    # Alice's purge erases only her own data
+    purge = alice.delete("/api/session/purge").json()
+    assert purge["datasets_removed"] == 1 and purge["runs_removed"] == 1
+    assert alice.get(f"/api/runs/{run_id}/download/csv").status_code == 404
+
+
+def test_session_cookie_is_httponly_and_samesite():
+    fresh = TestClient(app)
+    r = fresh.get("/api/health")
+    cookie = r.headers["set-cookie"]
+    assert cookie.startswith(f"{SESSION_COOKIE}=")
+    assert "httponly" in cookie.lower() and "samesite=lax" in cookie.lower()
+    # An existing valid session is kept, not reissued
+    assert "set-cookie" not in fresh.get("/api/health").headers
+
+
+def test_session_store_expiry_and_limits(monkeypatch):
+    import app.session_store as ss
+
+    clock = [1000.0]
+    monkeypatch.setattr(ss.time, "monotonic", lambda: clock[0])
+    store = SessionStore(ttl_seconds=60, max_sessions=2, max_datasets=2, max_runs=1, max_bytes=10_000)
+
+    # Per-session caps keep the most recent items
+    for i in range(3):
+        store.add_dataset("s1", f"d{i}", {"raw": b"x"})
+    assert store.get_dataset("s1", "d0") is None and store.get_dataset("s1", "d2") is not None
+    store.add_run("s1", "r0", {})
+    store.add_run("s1", "r1", {})
+    assert store.get_run("s1", "r0") is None and store.get_run("s1", "r1") is not None
+
+    # Idle sessions expire
+    clock[0] += 61
+    assert store.get_dataset("s1", "d2") is None
+
+    # Least recently used session is dropped beyond max_sessions
+    for sid in ("a", "b", "c"):
+        store.add_dataset(sid, "d", {"raw": b"x"})
+    assert store.get_dataset("a", "d") is None and store.get_dataset("c", "d") is not None
+
+    # The memory budget evicts the least recently used data first
+    store.add_dataset("b", "big1", {"raw": b"x" * 6000})
+    store.add_dataset("c", "big2", {"raw": b"x" * 6000})
+    assert store.get_dataset("b", "big1") is None and store.get_dataset("c", "big2") is not None
+
+
+def test_cross_origin_requests_are_not_allowed_by_default():
+    r = client.get("/api/catalog", headers={"Origin": "https://evil.example"})
+    assert "access-control-allow-origin" not in r.headers
+
+
+def test_server_listens_on_localhost_by_default(monkeypatch):
+    import run as run_module
+
+    seen = {}
+    monkeypatch.delenv("HOST", raising=False)
+    monkeypatch.setattr(run_module.uvicorn, "run", lambda *a, **kw: seen.update(kw))
+    run_module.main()
+    assert seen["host"] == "127.0.0.1"
+
+
+@pytest.mark.parametrize("model_id", ["holt_winters", "lag_ml_forecaster", "arima"])
+def test_forecast_intervals_are_real_prediction_intervals(model_id):
+    ds = client.post("/api/samples/retail_timeseries").json()["dataset_id"]
+    run = client.post("/api/run", json={"dataset_id": ds, "model_id": model_id}).json()
+    assert run["metrics"]["95% Interval Method"]
+    rows = [r for r in run["output_preview"]["rows"] if r["type"] == "Forecast"]
+    widths = [r["ci_upper_95"] - r["ci_lower_95"] for r in rows]
+    assert all(r["ci_lower_95"] < r["forecast"] < r["ci_upper_95"] for r in rows)
+    # Uncertainty grows with the horizon (allowing simulation noise between steps)
+    assert widths[-1] > widths[0]
+
+
+def test_recommended_alternatives_prefer_the_same_classification():
+    up = client.post("/api/samples/housing_regression").json()
+    models = up["eligibility"]["models"]
+    catalog = {m["id"]: m["category"] for cat in client.get("/api/catalog").json()["categories"] for m in cat["models"]}
+    checked = 0
+    for mid, verdict in models.items():
+        if verdict["compatible"]:
+            continue
+        same_cat_ready = [m for m, v in models.items() if v["compatible"] and catalog[m] == catalog[mid]]
+        if same_cat_ready:
+            assert catalog[verdict["recommended_alternatives"][0]["id"]] == catalog[mid]
+            checked += 1
+    assert checked >= 1
+
+
+def test_svm_classifier_gives_probabilities_without_deprecated_api():
+    ds = client.post("/api/samples/customer_churn").json()["dataset_id"]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run = client.post("/api/run", json={"dataset_id": ds, "model_id": "svm_classifier"}).json()
+    assert "ROC-AUC" in run["metrics"]
+    assert not [w for w in caught if "probability" in str(w.message)]

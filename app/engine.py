@@ -13,6 +13,7 @@ Generates for every run:
 from __future__ import annotations
 
 import datetime
+import inspect
 import math
 import time
 import warnings
@@ -32,6 +33,7 @@ from sklearn.cluster import (
     MiniBatchKMeans,
     SpectralClustering,
 )
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.compose import ColumnTransformer
 from sklearn.covariance import EllipticEnvelope
 from sklearn.decomposition import (
@@ -276,6 +278,32 @@ def _resolve_supervised_features(
     return fallback
 
 
+def _seed_kwarg(func: Any, seed: int) -> Dict[str, Any]:
+    """Seed argument for statsmodels: newer versions take `rng`, older ones `random_state`."""
+    if "rng" in inspect.signature(func).parameters:
+        return {"rng": np.random.default_rng(seed)}
+    return {"random_state": np.random.RandomState(seed)}
+
+
+def _logreg_strength(C: float) -> Dict[str, Any]:
+    """Regularization for LogisticRegression: scikit-learn >= 1.10 takes alpha = 1/C, older versions take C."""
+    if "alpha" in inspect.signature(LogisticRegression).parameters:
+        return {"alpha": 1.0 / C}
+    return {"C": C}
+
+
+def _svm_classifier(C: float, y_train: np.ndarray) -> Any:
+    """RBF SVM with Platt-scaled probabilities (replaces the deprecated SVC(probability=True)).
+
+    Calibration needs every class in every fold, so the fold count follows the smallest
+    class; with a single-row class, a plain SVC is used and no probabilities are reported.
+    """
+    folds = min(5, int(pd.Series(y_train).value_counts().min()))
+    if folds < 2:
+        return SVC(C=C, random_state=42)
+    return CalibratedClassifierCV(SVC(C=C, random_state=42), method="sigmoid", cv=folds, ensemble=False)
+
+
 def resolve_params(model_meta: Dict[str, Any], user_params: Dict[str, Any]) -> Dict[str, Any]:
     """Fill defaults and enforce the catalog's type, range and option constraints.
 
@@ -509,7 +537,7 @@ def run_model(
         pre, _, _ = _build_preprocessor(X_train, scale_numeric=not non_neg, non_negative_scale=non_neg)
 
         if model_id == "logistic_regression":
-            est = LogisticRegression(C=resolved_params["C"], max_iter=1000, random_state=42)
+            est = LogisticRegression(max_iter=1000, random_state=42, **_logreg_strength(resolved_params["C"]))
         elif model_id == "lda_classifier":
             est = LinearDiscriminantAnalysis()
         elif model_id == "gaussian_nb":
@@ -540,7 +568,7 @@ def run_model(
                 verbose=-1,
             )
         elif model_id == "svm_classifier":
-            est = SVC(C=resolved_params["C"], probability=True, random_state=42)
+            est = _svm_classifier(resolved_params["C"], y_train)
         elif model_id == "knn_classifier":
             k = min(resolved_params["n_neighbors"], max(1, len(X_train) - 1))
             est = KNeighborsClassifier(n_neighbors=k)
@@ -630,7 +658,12 @@ def run_model(
             f"predicting '{tcol}' across {len(class_names)} classes on held-out test observations."
         )
         leakage_steps = [
-            f"Stratified train/test split ({int((1 - test_size)*100)}%/{int(test_size*100)}%) performed before preprocessing.",
+            (
+                f"Stratified train/test split ({int((1 - test_size)*100)}%/{int(test_size*100)}%) performed before preprocessing."
+                if strat is not None
+                else f"Random (non-stratified) train/test split ({int((1 - test_size)*100)}%/{int(test_size*100)}%) performed before "
+                "preprocessing: a class has only one row, so class proportions could not be preserved."
+            ),
             "All imputation, scaling, and categorical encoding fitted strictly inside training fold.",
         ]
 
@@ -909,7 +942,7 @@ def run_model(
 
         if model_id == "seasonal_decomposition":
             period = min(resolved_params["period"], max(2, len(y_vals) // 2))
-            dec = seasonal_decompose(pd.Series(y_vals), model="additive", period=period, extrapolate_trend="freq")
+            dec = seasonal_decompose(pd.Series(y_vals), model="additive", period=period, extrapolate_trend=period)
             out_df = pd.DataFrame({
                 dcol: dates_str,
                 tcol: np.round(y_vals, 4),
@@ -964,6 +997,7 @@ def run_model(
 
             ci_low: Optional[List[float]] = None
             ci_high: Optional[List[float]] = None
+            interval_method = ""
 
             if model_id == "holt_winters":
                 sp = resolved_params.get("seasonal_periods", 12)
@@ -972,9 +1006,13 @@ def run_model(
                 val_pred = m_val.forecast(holdout_n)
                 m_full = ExponentialSmoothing(y_vals, trend="add", seasonal=use_seasonal, seasonal_periods=sp if use_seasonal else None).fit(optimized=True)
                 future_pred = m_full.forecast(horizon)
-                resid_std = float(np.std(y_vals - m_full.fittedvalues))
-                ci_low = [float(future_pred[i] - 1.96 * resid_std * math.sqrt(i + 1) * 0.6) for i in range(horizon)]
-                ci_high = [float(future_pred[i] + 1.96 * resid_std * math.sqrt(i + 1) * 0.6) for i in range(horizon)]
+                # 95% prediction interval from 1,000 simulated future paths of the fitted
+                # state-space model (statsmodels), so it widens with the horizon as it should
+                sims = np.asarray(m_full.simulate(nsimulations=horizon, repetitions=1000, error="add", anchor="end", **_seed_kwarg(m_full.simulate, 42)))
+                sims = sims.reshape(horizon, -1)
+                ci_low = np.percentile(sims, 2.5, axis=1).tolist()
+                ci_high = np.percentile(sims, 97.5, axis=1).tolist()
+                interval_method = "Simulated, 1,000 paths"
 
             elif model_id == "arima":
                 order = (resolved_params["p"], resolved_params["d"], resolved_params["q"])
@@ -986,6 +1024,7 @@ def run_model(
                 ci = np.asarray(fc.conf_int(alpha=0.05))
                 ci_low = ci[:, 0].tolist()
                 ci_high = ci[:, 1].tolist()
+                interval_method = "Analytic (statsmodels)"
 
             elif model_id == "sarima":
                 sp = min(resolved_params["seasonal_period"], max(2, len(train_y) // 3))
@@ -997,6 +1036,7 @@ def run_model(
                 ci = np.asarray(fc.conf_int(alpha=0.05))
                 ci_low = ci[:, 0].tolist()
                 ci_high = ci[:, 1].tolist()
+                interval_method = "Analytic (statsmodels)"
 
             elif model_id == "lag_ml_forecaster":
                 n_lags = min(resolved_params["n_lags"], max(2, len(train_y) - 4))
@@ -1024,9 +1064,33 @@ def run_model(
                 X_all, y_all = _make_lags(y_vals, n_lags)
                 gbr_full = GradientBoostingRegressor(random_state=42).fit(X_all, y_all)
                 future_pred = _recursive_forecast(gbr_full, y_vals, horizon, n_lags)
-                resid_std = float(np.std(test_y - val_pred))
-                ci_low = [float(future_pred[i] - 1.96 * resid_std) for i in range(horizon)]
-                ci_high = [float(future_pred[i] + 1.96 * resid_std) for i in range(horizon)]
+                # 95% prediction interval from a rolling-origin backtest: refit from several
+                # past origins, forecast `horizon` steps recursively, and measure the real
+                # h-step errors. Tree models cannot extrapolate trends, so their errors include
+                # systematic drift that simulated noise alone would miss.
+                n_obs = len(y_vals)
+                n_origins = min(8, n_obs - horizon - (n_lags + 5) + 1)
+                step_errors: List[List[float]] = [[] for _ in range(horizon)]
+                for origin in range(n_obs - horizon - max(n_origins, 0) + 1, n_obs - horizon + 1):
+                    hist = y_vals[:origin]
+                    if len(hist) < n_lags + 5:
+                        continue
+                    bt_model = GradientBoostingRegressor(random_state=42).fit(*_make_lags(hist, n_lags))
+                    bt_pred = _recursive_forecast(bt_model, hist, horizon, n_lags)
+                    for h in range(horizon):
+                        step_errors[h].append(float(y_vals[origin + h] - bt_pred[h]))
+                n_backtests = len(step_errors[0])
+                if n_backtests >= 2:
+                    rmse_h = np.array([math.sqrt(np.mean(np.square(e))) for e in step_errors])
+                    rmse_h = np.maximum.accumulate(rmse_h)  # uncertainty never shrinks with the horizon
+                    # Student-t multiplier: the error size is estimated from only a few backtests
+                    mult = float(scipy_stats.t.ppf(0.975, df=n_backtests - 1))
+                    ci_low = (future_pred - mult * rmse_h).tolist()
+                    ci_high = (future_pred + mult * rmse_h).tolist()
+                    interval_method = f"Backtest, {n_backtests} forecasts"
+                else:
+                    ci_low = ci_high = None
+                    interval_method = "None (series too short)"
             else:
                 raise ValueError(f"Unsupported time series model {model_id}")
 
@@ -1040,6 +1104,7 @@ def run_model(
                 "Holdout MAPE (%)": _clean_num(mape, 2),
                 "Forecast Horizon": horizon,
                 "Chronological Holdout Steps": holdout_n,
+                "95% Interval Method": interval_method,
             }
 
             hist_rows = [{dcol: dates_str[i], "type": "Historical", tcol: _clean_num(y_vals[i], 4), "forecast": None, "ci_lower_95": None, "ci_upper_95": None} for i in range(len(y_vals))]
@@ -1070,7 +1135,13 @@ def run_model(
             ]
             interpretation = (
                 f"{model_meta['name']} achieved chronological holdout MAPE of {_clean_num(mape, 2)}% (RMSE = {_clean_num(rmse, 2)}) "
-                f"and generated {horizon} future forecast steps with 95% confidence bounds."
+                f"and generated {horizon} future forecast steps"
+                + (f" with 95% prediction intervals ({interval_method.lower()})." if ci_low else " (the series is too short to estimate a prediction interval).")
+                + (
+                    f" The interval rests on only {n_backtests} backtest forecasts, so treat it as rough."
+                    if model_id == "lag_ml_forecaster" and 2 <= n_backtests < 6
+                    else ""
+                )
             )
             leakage_steps = [
                 f"Strict chronological holdout validation (final {holdout_n} timestamps reserved for testing; zero random shuffling).",
@@ -1695,7 +1766,7 @@ def run_model(
                 ("Random Forest", RandomForestClassifier(n_estimators=80, random_state=42, n_jobs=-1)),
                 ("Extra Trees", ExtraTreesClassifier(n_estimators=80, random_state=42, n_jobs=-1)),
                 ("XGBoost", XGBClassifier(n_estimators=80, max_depth=5, random_state=42, eval_metric="logloss", verbosity=0)),
-                ("SVM (RBF)", SVC(probability=True, random_state=42)),
+                ("SVM (RBF)", SVC(random_state=42)),
             ]
             leaderboard = []
             best_pipe = None

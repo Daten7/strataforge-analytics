@@ -56,7 +56,7 @@ FastAPI Server (app/main.py, served by Uvicorn via run.py)
   ├── Model Catalog (app/models_catalog.py)  → 11 classifications, 62 model specs & preconditions
   ├── Execution Engine (app/engine.py)       → Train-only pipelines, chronological splits, Model Cards, Python export
   ├── Exporters (app/exports.py)             → CSV, HTML executive report, JSON, Markdown Model Card, Python script
-  └── Ephemeral In-Memory Session Store      → Active datasets & runs in RAM (zero external DB; instant Purge Data)
+  └── Session Store (app/session_store.py)   → Per-browser datasets & runs in RAM (zero external DB; idle expiry; instant Purge Data)
 ```
 
 ## Prerequisites
@@ -261,19 +261,21 @@ Open **`http://localhost:8000`** in your browser.
 - **Exit the virtual environment:** Run `deactivate`.
 - **Restart later:** You do not need to reinstall packages. Just navigate into the project folder, reactivate `.venv`, and run `python run.py`.
 - **Interactive API Docs & Health Check:** While running, FastAPI exposes interactive Swagger UI at `http://localhost:8000/docs` and a health check at `http://localhost:8000/api/health`.
-- **Custom Host & Port:** By default, `run.py` binds to `HOST=0.0.0.0` and `PORT=8000`. Override them if port `8000` is busy or if you want to restrict access strictly to localhost (`127.0.0.1`):
+- **Custom Host & Port:** By default, `run.py` listens only on your own machine (`HOST=127.0.0.1`) on `PORT=8000`. Change the port if `8000` is busy, or set `HOST=0.0.0.0` to deliberately share the app on your network (see [Security, Privacy & Known Limitations](#security-privacy--known-limitations) first):
   - **Windows (PowerShell):**
     ```powershell
-    $env:HOST="127.0.0.1"; $env:PORT="8080"; python run.py
+    $env:PORT="8080"; python run.py
     ```
   - **Windows (Command Prompt):**
     ```cmd
-    set "HOST=127.0.0.1" && set "PORT=8080" && python run.py
+    set "PORT=8080" && python run.py
     ```
   - **macOS / Linux:**
     ```bash
-    HOST=127.0.0.1 PORT=8080 python run.py
+    PORT=8080 python run.py
     ```
+- **Session & Memory Limits:** Optional environment variables tune the in-memory store: `STRATAFORGE_SESSION_TTL_MINUTES` (idle minutes before a session is erased, default `120`), `STRATAFORGE_MAX_DATASETS` / `STRATAFORGE_MAX_RUNS` (kept per session, default `10` / `50`), `STRATAFORGE_MAX_SESSIONS` (default `100`), and `STRATAFORGE_MAX_STORE_MB` (total memory budget, default `2048`; least recently used data is evicted first).
+- **Cross-Origin Access:** The bundled UI needs no CORS. To let a web app on another origin call the API, list its origins in `STRATAFORGE_CORS_ORIGINS` (comma-separated).
 
 ## Supported Formats & Built-in Sample Datasets
 
@@ -304,7 +306,9 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 | `POST` | `/api/validate-model` | Evaluate per-model Data Contract compatibility and Leakage Guard alerts |
 | `POST` | `/api/run` | Execute a validated model and return metrics, charts, Model Card, Leakage Audit, and Python code |
 | `GET` | `/api/runs/{run_id}/download/{fmt}` | Export run outputs (`fmt`: `csv`, `html`, `json`, `modelcard`, or `python`) |
-| `DELETE` | `/api/session/purge` | Immediately erase all in-memory datasets and model runs (Right to Erasure) |
+| `DELETE` | `/api/session/purge` | Immediately erase the caller's in-memory datasets and model runs (Right to Erasure) |
+
+Datasets and runs belong to the browser session that created them, identified by the `sf_session` cookie the server sets on first visit. API clients other than a browser must keep and resend that cookie (e.g. `requests.Session()` or `curl -c/-b`).
 
 ## Running Tests
 
@@ -325,7 +329,7 @@ Or invoke `pytest` directly from the virtual environment without activating:
 | --- | --- | --- |
 | **Windows** | `Activate.ps1 cannot be loaded because running scripts is disabled` | Run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in PowerShell, then re-run `.\.venv\Scripts\Activate.ps1`. |
 | **Windows** | `'python' is not recognized` | Use `py -3` instead of `python`, or re-run the Python installer with **"Add python.exe to PATH"** checked and reopen your terminal. |
-| **Windows** | Windows Defender Firewall prompt on startup | Start with `$env:HOST="127.0.0.1"; python run.py` so the server only listens on your local machine. |
+| **Windows** | Windows Defender Firewall prompt on startup | Only happens with `HOST=0.0.0.0`; the default (`127.0.0.1`) listens on your local machine only. |
 | **macOS** | `XGBoostError` or `OSError: Library not loaded: libomp.dylib` | Install OpenMP via Homebrew: `brew install libomp`. |
 | **Linux** | `ensurepip is not available` when creating `.venv` | On Ubuntu/Debian, install the venv module: `sudo apt install -y python3-venv`. |
 | **Linux** | `libgomp.so.1: cannot open shared object file` | Install OpenMP (`libgomp1` on Ubuntu/Debian, `libgomp` on Fedora/RHEL, `gcc-libs` on Arch). |
@@ -333,11 +337,12 @@ Or invoke `pytest` directly from the virtual environment without activating:
 
 ## Security, Privacy & Known Limitations
 
-- **Ephemeral In-Memory Storage:** Datasets and model runs live strictly in server RAM (`DATASETS` and `RUNS`) for single-session local/team use. All session data is cleared automatically when the server restarts or immediately via **Purge Data** (`DELETE /api/session/purge`).
+- **Ephemeral, Per-Session Storage:** Datasets and model runs live strictly in server RAM, kept separately for each browser session (HttpOnly, SameSite=Lax `sf_session` cookie). One visitor cannot read, download, or purge another's data. Data is erased via **Purge Data** (`DELETE /api/session/purge`, which affects only your own session), after 2 hours of inactivity, or on server restart. Total memory use is capped (see *Session & Memory Limits* above).
 - **File-Size Limit:** Uploads are capped at **50 MB per file** (enforced both during upload buffering and Layer-1 validation).
 - **Safe Script Inspection:** `.py` files are parsed exclusively via Python's static `ast` module — arbitrary code is never executed, and `.pkl`/`.pickle`/executable uploads are rejected upfront.
-- **Network Binding:** `run.py` defaults to `HOST=0.0.0.0` (reachable on your local network). Set `HOST=127.0.0.1` when you only want loopback access from your own machine.
-- **No Built-In Authentication:** StrataForge is designed for local or trusted internal sessions; place it behind an authenticating reverse proxy if deploying to shared infrastructure.
+- **Network Binding:** `run.py` defaults to `HOST=127.0.0.1`, so only your own machine can reach it. Setting `HOST=0.0.0.0` exposes it to your network, and the server prints a warning on startup when you do.
+- **No Built-In Authentication:** Session isolation keeps visitors' data apart, but anyone who can reach the server can use it. Put an authenticating reverse proxy in front of it before deploying to shared infrastructure.
+- **Forecast Intervals:** All 95% forecast intervals are genuine prediction intervals. ARIMA and SARIMA use statsmodels' analytic intervals; Holt-Winters simulates 1,000 future paths from the fitted model; Lag-Feature ML refits from up to 8 past forecast origins and sizes each step's interval from the errors actually observed at that step (Student-t multiplier). The method used is shown with every forecast.
 
 ## Documentation & Project Structure
 

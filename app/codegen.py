@@ -73,9 +73,11 @@ REGRESSORS: Dict[str, Estimator] = {
 }
 
 CLASSIFIERS: Dict[str, Estimator] = {
+    # scikit-learn >= 1.10 takes alpha = 1/C; older versions take C (mirrors engine._logreg_strength)
     "logistic_regression": lambda p: (
-        "from sklearn.linear_model import LogisticRegression",
-        f"LogisticRegression(C={p['C']!r}, max_iter=1000, random_state=42)",
+        "import inspect\nfrom sklearn.linear_model import LogisticRegression",
+        f'LogisticRegression(max_iter=1000, random_state=42, **({{"alpha": 1 / {p["C"]!r}}} '
+        f'if "alpha" in inspect.signature(LogisticRegression).parameters else {{"C": {p["C"]!r}}}))',
     ),
     "lda_classifier": lambda p: (
         "from sklearn.discriminant_analysis import LinearDiscriminantAnalysis",
@@ -103,7 +105,12 @@ CLASSIFIERS: Dict[str, Estimator] = {
         "from lightgbm import LGBMClassifier",
         f"LGBMClassifier(n_estimators={p['n_estimators']!r}, learning_rate={p['learning_rate']!r}, random_state=42, verbose=-1)",
     ),
-    "svm_classifier": lambda p: ("from sklearn.svm import SVC", f"SVC(C={p['C']!r}, probability=True, random_state=42)"),
+    # Platt-calibrated SVM; mirrors engine._svm_classifier
+    "svm_classifier": lambda p: (
+        "from sklearn.calibration import CalibratedClassifierCV\nfrom sklearn.svm import SVC",
+        f'(CalibratedClassifierCV(SVC(C={p["C"]!r}, random_state=42), method="sigmoid", cv=min(5, int(pd.Series(y_train).value_counts().min())), ensemble=False) '
+        f'if pd.Series(y_train).value_counts().min() >= 2 else SVC(C={p["C"]!r}, random_state=42))',
+    ),
     "knn_classifier": lambda p: (
         "from sklearn.neighbors import KNeighborsClassifier",
         f"KNeighborsClassifier(n_neighbors=min({p['n_neighbors']!r}, max(1, len(X_train) - 1)))",
@@ -459,7 +466,7 @@ y = ts[target].values.astype(float)
         imports.append("from statsmodels.tsa.seasonal import seasonal_decompose")
         body = prep + f'''
 period = min({p["period"]!r}, max(2, len(y) // 2))
-result = seasonal_decompose(pd.Series(y), model="additive", period=period, extrapolate_trend="freq")
+result = seasonal_decompose(pd.Series(y), model="additive", period=period, extrapolate_trend=period)
 print(f"Period Used: {{period}}")
 ts["trend"], ts["seasonal"], ts["residual"] = result.trend.values, result.seasonal.values, result.resid.values
 '''
@@ -818,7 +825,7 @@ candidates = [
     ("Random Forest", RandomForestClassifier(n_estimators=80, random_state=42, n_jobs=-1)),
     ("Extra Trees", ExtraTreesClassifier(n_estimators=80, random_state=42, n_jobs=-1)),
     ("XGBoost", XGBClassifier(n_estimators=80, max_depth=5, random_state=42, eval_metric="logloss", verbosity=0)),
-    ("SVM (RBF)", SVC(probability=True, random_state=42)),
+    ("SVM (RBF)", SVC(random_state=42)),
 ]
 cv = StratifiedKFold(n_splits=cv_n, shuffle=True, random_state=42)
 leaderboard = []

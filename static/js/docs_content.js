@@ -164,7 +164,7 @@ window.renderDocumentation = function renderDocumentation(container) {
         <li><strong>Frontend &amp; Charts:</strong> Vanilla HTML5, CSS3, ES6+ JavaScript, and a custom zero-dependency HiDPI HTML5 Canvas scientific charting engine.</li>
         <li><strong>Data Ingestion:</strong> <code>pandas</code>, <code>numpy</code>, <code>pyarrow</code>, <code>openpyxl</code>, <code>xlrd</code>, <code>python-docx</code>, <code>pypdf</code>, <code>chardet</code>, and Python stdlib <code>sqlite3</code> / <code>ast</code>.</li>
         <li><strong>Modeling &amp; Statistics:</strong> <code>scikit-learn</code>, <code>xgboost</code>, <code>lightgbm</code>, <code>statsmodels</code>, <code>scipy</code>, <code>lifelines</code>, and <code>mlxtend</code>.</li>
-        <li><strong>Operational Limits:</strong> Uploads are capped at <strong>50 MB per file</strong>. Uploaded datasets and model runs are kept strictly in ephemeral server memory (never written to an external database) and are cleared on server restart or when you click <strong>Purge Data</strong>.</li>
+        <li><strong>Operational Limits:</strong> Uploads are capped at <strong>50 MB per file</strong>. Uploaded datasets and model runs are kept strictly in ephemeral server memory (never written to an external database), separately for each browser session. They are cleared when you click <strong>Purge Data</strong>, after 2 hours of inactivity, or on server restart. Each session keeps your 10 most recent datasets and 50 most recent model runs.</li>
       </ul>
     </article>
   `;

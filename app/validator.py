@@ -1353,13 +1353,17 @@ def scan_global_eligibility(df: pd.DataFrame, profile: Dict[str, Any]) -> Dict[s
         else:
             cat_stat["incompatible"] += 1
 
-    # Add recommended alternatives for incompatible models
+    # Recommend ready alternatives for incompatible models: same classification first
+    # (closest to what the user was trying to do), then the rest of the catalog
     for mid, res in per_model.items():
         if not res["compatible"]:
-            # Suggest up to 3 compatible models
+            own_cat = MODELS_BY_ID[mid]["category"]
+            ranked = [rm for rm in ready_models if MODELS_BY_ID[rm]["category"] == own_cat] + [
+                rm for rm in ready_models if MODELS_BY_ID[rm]["category"] != own_cat
+            ]
             res["recommended_alternatives"] = [
                 {"id": rm, "name": MODELS_BY_ID[rm]["name"], "category": CATEGORIES_BY_ID[MODELS_BY_ID[rm]["category"]]["short_name"]}
-                for rm in ready_models[:4]
+                for rm in ranked[:4]
             ]
 
     can_apply_any = len(ready_models) > 0

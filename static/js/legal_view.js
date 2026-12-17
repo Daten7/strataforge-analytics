@@ -48,7 +48,7 @@ window.renderGovernanceView = function renderGovernanceView(container, gov) {
   container.innerHTML = `
     <div class="verdict-banner is-ok">
       <strong>Governance Research Determination:</strong> ${gov.summary_verdict}
-      <div style="margin-top:6px;font-size:12px;opacity:0.9;">Policy Effective Date: ${gov.last_updated} &middot; You can erase all in-session uploaded datasets at any time using the <strong>Purge Data</strong> button in the header.</div>
+      <div style="margin-top:6px;font-size:12px;opacity:0.9;">Policy Effective Date: ${gov.last_updated} &middot; You can erase all of your uploaded datasets and results at any time using the <strong>Purge Data</strong> button in the header.</div>
     </div>
 
     ${sectionsHtml}
