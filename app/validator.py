@@ -504,11 +504,15 @@ def parse_uploaded_file(
                 if txt:
                     # Split into meaningful paragraphs if single page or keep page/paragraph chunks
                     paras = [p.strip() for p in re.split(r"\n\s*\n+", txt) if len(p.strip()) >= 20]
-                    if len(paras) >= 2:
-                        for p in paras:
-                            chunks.append({"page": idx + 1, "text": p})
-                    else:
-                        chunks.append({"page": idx + 1, "text": txt})
+                    if len(paras) < 2:
+                        # pypdf usually separates lines with single newlines and emits no blank
+                        # lines, so paragraph breaks are lost. Rejoin wrapped lines (repairing
+                        # words hyphenated across a line break) and use sentences instead.
+                        flowed = re.sub(r"\s+", " ", re.sub(r"(\w)-\n(\w)", r"\1\2", txt)).strip()
+                        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])", flowed) if len(s.strip()) >= 20]
+                        paras = sentences if len(sentences) >= 2 else [flowed]
+                    for p in paras:
+                        chunks.append({"page": idx + 1, "text": p})
             if not chunks:
                 raise ValueError("PDF contains no extractable text (it may be a scanned image-only PDF without OCR).")
             df = pd.DataFrame(chunks)

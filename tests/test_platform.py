@@ -548,3 +548,43 @@ def test_svm_classifier_gives_probabilities_without_deprecated_api():
         run = client.post("/api/run", json={"dataset_id": ds, "model_id": "svm_classifier"}).json()
     assert "ROC-AUC" in run["metrics"]
     assert not [w for w in caught if "probability" in str(w.message)]
+
+
+def _minimal_pdf(lines):
+    """Build a one-page PDF with one text line per entry (no blank lines, like real PDFs)."""
+    content = "BT /F1 11 Tf 50 750 Td 14 TL " + " ".join(f"({ln}) Tj T*" for ln in lines) + " ET"
+    objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+        f"<< /Length {len(content)} >>\nstream\n{content}\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out, offsets = "%PDF-1.4\n", []
+    for i, obj in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{obj}\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n" + "".join(f"{o:010d} 00000 n \n" for o in offsets)
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+    return out.encode()
+
+
+def test_single_page_pdf_without_blank_lines_is_split_into_sentences():
+    # Lines wrap mid-sentence and one word is hyphenated across a line break
+    lines = [
+        "Machine learning models need careful validation on held",
+        "out data. Data leakage inflates the reported accu-",
+        "racy of many published studies. Time series must be split",
+        "chronologically to avoid peeking at the future. Model cards",
+        "document intended use and known limitations. Datasheets describe",
+        "how a dataset was collected and labeled. Feature scaling must",
+        "be fitted on the training fold only.",
+    ]
+    up = client.post("/api/upload", files={"file": ("paper.pdf", _minimal_pdf(lines))}).json()
+    assert up["valid"] is True and up["modality"] == "text"
+    texts = [r["text"] for r in up["preview"]["rows"]]
+    assert len(texts) == 6
+    assert "Data leakage inflates the reported accuracy of many published studies." in texts
+    r = client.post("/api/run", json={"dataset_id": up["dataset_id"], "model_id": "tfidf_analysis"})
+    assert r.status_code == 200, r.text
