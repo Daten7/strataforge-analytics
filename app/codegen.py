@@ -13,6 +13,7 @@ code into the downloaded script.
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.models_catalog import MODELS_BY_ID
@@ -73,9 +74,11 @@ REGRESSORS: Dict[str, Estimator] = {
 }
 
 CLASSIFIERS: Dict[str, Estimator] = {
+    # scikit-learn >= 1.10 takes alpha = 1/C; older versions take C (mirrors engine._logreg_strength)
     "logistic_regression": lambda p: (
-        "from sklearn.linear_model import LogisticRegression",
-        f"LogisticRegression(C={p['C']!r}, max_iter=1000, random_state=42)",
+        "import inspect\nfrom sklearn.linear_model import LogisticRegression",
+        f'LogisticRegression(max_iter=1000, random_state=42, **({{"alpha": 1 / {p["C"]!r}}} '
+        f'if "alpha" in inspect.signature(LogisticRegression).parameters else {{"C": {p["C"]!r}}}))',
     ),
     "lda_classifier": lambda p: (
         "from sklearn.discriminant_analysis import LinearDiscriminantAnalysis",
@@ -103,7 +106,12 @@ CLASSIFIERS: Dict[str, Estimator] = {
         "from lightgbm import LGBMClassifier",
         f"LGBMClassifier(n_estimators={p['n_estimators']!r}, learning_rate={p['learning_rate']!r}, random_state=42, verbose=-1)",
     ),
-    "svm_classifier": lambda p: ("from sklearn.svm import SVC", f"SVC(C={p['C']!r}, probability=True, random_state=42)"),
+    # Platt-calibrated SVM; mirrors engine._svm_classifier
+    "svm_classifier": lambda p: (
+        "from sklearn.calibration import CalibratedClassifierCV\nfrom sklearn.svm import SVC",
+        f'(CalibratedClassifierCV(SVC(C={p["C"]!r}, random_state=42), method="sigmoid", cv=min(5, int(pd.Series(y_train).value_counts().min())), ensemble=False) '
+        f'if pd.Series(y_train).value_counts().min() >= 2 else SVC(C={p["C"]!r}, random_state=42))',
+    ),
     "knn_classifier": lambda p: (
         "from sklearn.neighbors import KNeighborsClassifier",
         f"KNeighborsClassifier(n_neighbors=min({p['n_neighbors']!r}, max(1, len(X_train) - 1)))",
@@ -146,6 +154,32 @@ PREPROCESSOR_IMPORTS = [
 # Data loading
 # ---------------------------------------------------------------------------
 
+EXTRACTED_TABLE_NAME = "extracted_table.csv"
+DOCUMENT_EXTENSIONS = (".docx", ".pdf", ".py")
+
+
+def bundle_data_filename(filename: str) -> str:
+    """File name the script reads and the bundle stores the source under.
+
+    Directory parts (either slash style) and control characters are dropped, so the
+    name is safe as a single entry in a zip archive.
+    """
+    name = re.split(r"[\\/]", str(filename or ""))[-1]
+    name = "".join(ch for ch in name if ch.isprintable()).strip()
+    if name in ("", ".", ".."):
+        name = "data" + (os.path.splitext(str(filename or ""))[1] or ".csv")
+    return name
+
+
+def table_schema(df) -> Dict[str, List[str]]:
+    """Column types a CSV copy of ``df`` needs to be read back identically."""
+    import pandas as pd  # local import: codegen otherwise only builds strings
+
+    text = [str(c) for c in df.columns if df[c].dtype == object or isinstance(df[c].dtype, pd.StringDtype)]
+    dates = [str(c) for c in df.columns if pd.api.types.is_datetime64_any_dtype(df[c])]
+    return {"text": text, "dates": dates}
+
+
 def _loader(filename: str, source: Dict[str, Any]) -> Tuple[List[str], str]:
     """Return (imports, code) that load the source file into ``df`` the way the platform did."""
     ext = (source.get("extension") or os.path.splitext(filename.lower())[1]).lower()
@@ -153,8 +187,8 @@ def _loader(filename: str, source: Dict[str, Any]) -> Tuple[List[str], str]:
     enc = opts.get("encoding") or "utf-8"
     sheet = source.get("selected_sheet")
     imports: List[str] = []
-    data_path = os.path.basename(filename) or "data.csv"
-    head = f"DATA_PATH = {data_path!r}  # change this to where your copy of the file lives\n"
+    data_path = bundle_data_filename(filename)
+    head = f"DATA_PATH = {data_path!r}  # included in the reproducibility bundle; change if your copy lives elsewhere\n"
 
     if ext in (".csv", ".tsv") or (ext == ".txt" and opts.get("sep")):
         kwargs = [f"sep={opts.get('sep', ',' if ext != '.tsv' else chr(9))!r}", f"encoding={enc!r}"]
@@ -209,12 +243,19 @@ def _loader(filename: str, source: Dict[str, Any]) -> Tuple[List[str], str]:
         )
     else:
         # .docx, .pdf and .py sources: StrataForge extracted a table from the document.
-        # Re-implementing that extraction here would not be faithful, so read a CSV copy.
+        # Re-implementing that extraction here would not be faithful, so the reproducibility
+        # bundle ships the extracted table as CSV, read back with the original column types.
+        schema = source.get("table_schema") or {}
+        kwargs = []
+        if schema.get("text"):
+            kwargs.append(f"dtype={ {c: 'str' for c in schema['text']}!r}")
+        if schema.get("dates"):
+            kwargs.append(f"parse_dates={list(schema['dates'])!r}")
         code = (
-            "# The source was a document (.docx / .pdf / .py), from which StrataForge extracted a table.\n"
-            "# Save that extracted table as a CSV file and point DATA_PATH at it.\n"
-            "DATA_PATH = \"extracted_table.csv\"\n"
-            "df = pd.read_csv(DATA_PATH)\n"
+            f"# StrataForge extracted a table from the document {os.path.basename(filename)!r}.\n"
+            f"# The reproducibility bundle includes it as {EXTRACTED_TABLE_NAME!r} next to this script.\n"
+            f"DATA_PATH = {EXTRACTED_TABLE_NAME!r}\n"
+            f"df = pd.read_csv({', '.join(['DATA_PATH'] + kwargs)})\n"
         )
 
     code += (
@@ -459,7 +500,7 @@ y = ts[target].values.astype(float)
         imports.append("from statsmodels.tsa.seasonal import seasonal_decompose")
         body = prep + f'''
 period = min({p["period"]!r}, max(2, len(y) // 2))
-result = seasonal_decompose(pd.Series(y), model="additive", period=period, extrapolate_trend="freq")
+result = seasonal_decompose(pd.Series(y), model="additive", period=period, extrapolate_trend=period)
 print(f"Period Used: {{period}}")
 ts["trend"], ts["seasonal"], ts["residual"] = result.trend.values, result.seasonal.values, result.resid.values
 '''
@@ -818,7 +859,7 @@ candidates = [
     ("Random Forest", RandomForestClassifier(n_estimators=80, random_state=42, n_jobs=-1)),
     ("Extra Trees", ExtraTreesClassifier(n_estimators=80, random_state=42, n_jobs=-1)),
     ("XGBoost", XGBClassifier(n_estimators=80, max_depth=5, random_state=42, eval_metric="logloss", verbosity=0)),
-    ("SVM (RBF)", SVC(probability=True, random_state=42)),
+    ("SVM (RBF)", SVC(random_state=42)),
 ]
 cv = StratifiedKFold(n_splits=cv_n, shuffle=True, random_state=42)
 leaderboard = []
@@ -890,7 +931,8 @@ def generate_python_code(
         f'"""Reproducible pipeline generated by StrataForge: {meta["name"]}.\n'
         "\n"
         "Re-creates the run with the same columns, parameters and random seeds.\n"
-        "Set DATA_PATH to your copy of the source file, then run: python <this file>\n"
+        "Download the reproducibility bundle (.zip) to get this script together with its data,\n"
+        "then run it from the unzipped folder: python pipeline.py\n"
         '"""\n'
     )
     params_line = f"# Parameters used: {params!r}\n"

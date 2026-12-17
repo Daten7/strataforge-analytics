@@ -25,7 +25,8 @@ A research-grounded, leakage-guarded data science platform where users upload lo
   - **Data Cascade Audit** (*Sambasivan et al., ACM CHI 2021*) — Data Readiness Score (0–100), missingness, zero-variance, duplicate, and ID column checks.
   - **Leakage Guard Engine** (*Kapoor & Narayanan, Patterns 2023*) — Train-only preprocessing pipelines, chronological time-series splits, target-leakage alerts, and Leakage Audits.
   - **Automated Transparency** — Standardized **Model Cards** (*Mitchell et al., FAT\* 2019*) and **Dataset Datasheets** (*Gebru et al., CACM 2021*).
-  - **Zero Vendor Lock-In** — Download output `.csv`, Executive `.html` report, `.json` metrics, `.md` Model Card, and reproducible `.py` pipeline code.
+  - **Zero Vendor Lock-In** — Download output `.csv`, Executive `.html` report, `.json` metrics, `.md` Model Card, reproducible `.py` pipeline code, and a **Reproducibility Bundle** (`.zip`: the script plus the exact data it reads, pinned library versions, expected metrics and checksums).
+  - **Accounts & Audit Log** — Sign-in required; administrators create accounts (no public sign-up), and sign-ins, uploads, model runs and account changes are recorded.
 - **Onboarding, Plain-Language Docs & Legal Governance**
   - Interactive 4-step First-Visit Quick Guide.
   - Simple & Advanced plain-language Documentation.
@@ -56,7 +57,9 @@ FastAPI Server (app/main.py, served by Uvicorn via run.py)
   ├── Model Catalog (app/models_catalog.py)  → 11 classifications, 62 model specs & preconditions
   ├── Execution Engine (app/engine.py)       → Train-only pipelines, chronological splits, Model Cards, Python export
   ├── Exporters (app/exports.py)             → CSV, HTML executive report, JSON, Markdown Model Card, Python script
-  └── Ephemeral In-Memory Session Store      → Active datasets & runs in RAM (zero external DB; instant Purge Data)
+  ├── Exporters also build the Reproducibility Bundle (.zip)
+  ├── Accounts (app/auth.py)                 → Admin-managed users (SQLite, scrypt hashes), sign-in throttling, audit log
+  └── Session Store (app/session_store.py)   → Per-sign-in datasets & runs in RAM (idle expiry; instant Purge Data; erased at sign-out)
 ```
 
 ## Prerequisites
@@ -140,7 +143,7 @@ python run.py
 
 #### 4. Open StrataForge
 
-Open your browser and go to **`http://localhost:8000`** *(use `localhost` or `127.0.0.1` on Windows rather than `0.0.0.0`)*.
+Open your browser and go to **`http://localhost:8000`** *(use `localhost` or `127.0.0.1` on Windows rather than `0.0.0.0`)*. On the very first start, sign in with the one-time administrator password printed in the terminal (see [First Sign-In & Managing Accounts](#first-sign-in--managing-accounts)).
 
 ---
 
@@ -191,7 +194,7 @@ python run.py
 
 #### 4. Open StrataForge
 
-Open **`http://localhost:8000`** in your browser (or run `open http://localhost:8000` in another terminal tab).
+Open **`http://localhost:8000`** in your browser (or run `open http://localhost:8000` in another terminal tab). On the very first start, sign in with the one-time administrator password printed in the terminal (see [First Sign-In & Managing Accounts](#first-sign-in--managing-accounts)).
 
 ---
 
@@ -251,7 +254,27 @@ python run.py
 
 #### 4. Open StrataForge
 
-Open **`http://localhost:8000`** in your browser.
+Open **`http://localhost:8000`** in your browser. On the very first start, sign in with the one-time administrator password printed in the terminal (see [First Sign-In & Managing Accounts](#first-sign-in--managing-accounts)).
+
+---
+
+## First Sign-In & Managing Accounts
+
+StrataForge requires signing in. There is **no public sign-up**: administrators create every account.
+
+- **First start:** if no accounts exist, the server creates an administrator named `admin` with a random one-time password and prints it **once** in the terminal. Sign in with it at `http://localhost:8000`; you will be asked to choose your own password (at least 12 characters) before continuing. No default password is ever shipped.
+- **Choosing the first administrator yourself:** set `STRATAFORGE_ADMIN_USERNAME` and `STRATAFORGE_ADMIN_PASSWORD` before the first start (used only while no account exists).
+- **Adding people:** in the app, open **Users & Audit** (administrators only) and create an account. A one-time password is shown once; share it privately. The person must replace it at first sign-in, so administrators never know anyone's real password.
+- **From the command line** (works while the server runs; changes apply immediately):
+  ```bash
+  python manage_users.py list
+  python manage_users.py create j.smith            # prints a one-time password
+  python manage_users.py create ops --admin
+  python manage_users.py reset-password j.smith    # also how to recover a lost admin password
+  python manage_users.py disable j.smith
+  python manage_users.py audit --limit 100
+  ```
+- Accounts and the audit log are stored in `data/strataforge_auth.db` (change with `STRATAFORGE_AUTH_DB`). The folder is git-ignored; back it up and keep it private.
 
 ---
 
@@ -261,19 +284,22 @@ Open **`http://localhost:8000`** in your browser.
 - **Exit the virtual environment:** Run `deactivate`.
 - **Restart later:** You do not need to reinstall packages. Just navigate into the project folder, reactivate `.venv`, and run `python run.py`.
 - **Interactive API Docs & Health Check:** While running, FastAPI exposes interactive Swagger UI at `http://localhost:8000/docs` and a health check at `http://localhost:8000/api/health`.
-- **Custom Host & Port:** By default, `run.py` binds to `HOST=0.0.0.0` and `PORT=8000`. Override them if port `8000` is busy or if you want to restrict access strictly to localhost (`127.0.0.1`):
+- **Custom Host & Port:** By default, `run.py` listens only on your own machine (`HOST=127.0.0.1`) on `PORT=8000`. Change the port if `8000` is busy, or set `HOST=0.0.0.0` to deliberately share the app on your network (see [Security, Privacy & Known Limitations](#security-privacy--known-limitations) first):
   - **Windows (PowerShell):**
     ```powershell
-    $env:HOST="127.0.0.1"; $env:PORT="8080"; python run.py
+    $env:PORT="8080"; python run.py
     ```
   - **Windows (Command Prompt):**
     ```cmd
-    set "HOST=127.0.0.1" && set "PORT=8080" && python run.py
+    set "PORT=8080" && python run.py
     ```
   - **macOS / Linux:**
     ```bash
-    HOST=127.0.0.1 PORT=8080 python run.py
+    PORT=8080 python run.py
     ```
+- **Session & Memory Limits:** Optional environment variables tune sign-ins and the in-memory store: `STRATAFORGE_SESSION_TTL_MINUTES` (idle minutes before you are signed out and your data erased, default `120`), `STRATAFORGE_SESSION_MAX_HOURS` (sign-in lifetime even when active, default `12`), `STRATAFORGE_MAX_DATASETS` / `STRATAFORGE_MAX_RUNS` (kept per session, default `10` / `50`), `STRATAFORGE_MAX_SESSIONS` (default `100`), and `STRATAFORGE_MAX_STORE_MB` (total memory budget, default `2048`; least recently used data is evicted first).
+- **HTTPS & Reverse Proxies:** When the app is served over HTTPS by a reverse proxy, set `STRATAFORGE_SECURE_COOKIES=1` so the sign-in cookie is only ever sent over HTTPS. The proxy must pass the original `Host` (or `X-Forwarded-Host`) header, or browsers' sign-in and upload requests are refused as cross-site. Sign-in throttling uses the client address from `X-Forwarded-For` when the proxy runs on the same machine; for a proxy elsewhere, set uvicorn's `FORWARDED_ALLOW_IPS` to its address.
+- **Cross-Origin Access:** The bundled UI needs no CORS. To let a web app on another origin call the API, list its origins in `STRATAFORGE_CORS_ORIGINS` (comma-separated).
 
 ## Supported Formats & Built-in Sample Datasets
 
@@ -294,7 +320,11 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 
 | Method | Endpoint | Description |
 | --- | --- | --- |
-| `GET` | `/api/health` | Health check returning service status and version |
+| `GET` | `/api/health` | Health check returning service status and version (no sign-in needed) |
+| `POST` | `/api/auth/login` | Sign in with `{"username", "password"}`; sets the `sf_session` cookie |
+| `POST` | `/api/auth/logout` | Sign out and erase the session's in-memory data |
+| `GET` | `/api/auth/me` | The signed-in account |
+| `POST` | `/api/auth/change-password` | Change your password (`current_password`, `new_password`) |
 | `GET` | `/api/meta` | Platform brand metadata, supported/blocked formats, and built-in sample catalog |
 | `GET` | `/api/catalog` | Full taxonomy of 11 classifications and 62 model specifications |
 | `GET` | `/api/governance` | Terms, user rights & responsibilities, and peer-reviewed literature citations |
@@ -303,8 +333,20 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 | `POST` | `/api/samples/{sample_id}` | Load and validate one of the 7 built-in sample datasets |
 | `POST` | `/api/validate-model` | Evaluate per-model Data Contract compatibility and Leakage Guard alerts |
 | `POST` | `/api/run` | Execute a validated model and return metrics, charts, Model Card, Leakage Audit, and Python code |
-| `GET` | `/api/runs/{run_id}/download/{fmt}` | Export run outputs (`fmt`: `csv`, `html`, `json`, `modelcard`, or `python`) |
-| `DELETE` | `/api/session/purge` | Immediately erase all in-memory datasets and model runs (Right to Erasure) |
+| `GET` | `/api/datasets/{dataset_id}/table.csv` | The parsed (or, for documents, extracted) table exactly as the models see it |
+| `GET` | `/api/runs/{run_id}/download/{fmt}` | Export run outputs (`fmt`: `csv`, `html`, `json`, `modelcard`, `python`, or `bundle` for the reproducibility `.zip`) |
+| `DELETE` | `/api/session/purge` | Immediately erase the caller's in-memory datasets and model runs (Right to Erasure) |
+| `GET`, `POST`, `DELETE` | `/api/admin/users…` | Administrators: list, create, reset password, enable/disable, change role, delete accounts |
+| `GET` | `/api/admin/audit` | Administrators: recent audit events (`limit`, `username`) |
+
+Every endpoint except `/api/health` and `/api/auth/login` requires signing in. Datasets and runs belong to the sign-in that created them. API clients sign in first and then resend the `sf_session` cookie, for example:
+
+```python
+import requests
+s = requests.Session()
+s.post("http://localhost:8000/api/auth/login", json={"username": "j.smith", "password": "..."}).raise_for_status()
+print(s.get("http://localhost:8000/api/catalog").json()["total_models"])
+```
 
 ## Running Tests
 
@@ -325,7 +367,7 @@ Or invoke `pytest` directly from the virtual environment without activating:
 | --- | --- | --- |
 | **Windows** | `Activate.ps1 cannot be loaded because running scripts is disabled` | Run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in PowerShell, then re-run `.\.venv\Scripts\Activate.ps1`. |
 | **Windows** | `'python' is not recognized` | Use `py -3` instead of `python`, or re-run the Python installer with **"Add python.exe to PATH"** checked and reopen your terminal. |
-| **Windows** | Windows Defender Firewall prompt on startup | Start with `$env:HOST="127.0.0.1"; python run.py` so the server only listens on your local machine. |
+| **Windows** | Windows Defender Firewall prompt on startup | Only happens with `HOST=0.0.0.0`; the default (`127.0.0.1`) listens on your local machine only. |
 | **macOS** | `XGBoostError` or `OSError: Library not loaded: libomp.dylib` | Install OpenMP via Homebrew: `brew install libomp`. |
 | **Linux** | `ensurepip is not available` when creating `.venv` | On Ubuntu/Debian, install the venv module: `sudo apt install -y python3-venv`. |
 | **Linux** | `libgomp.so.1: cannot open shared object file` | Install OpenMP (`libgomp1` on Ubuntu/Debian, `libgomp` on Fedora/RHEL, `gcc-libs` on Arch). |
@@ -333,11 +375,15 @@ Or invoke `pytest` directly from the virtual environment without activating:
 
 ## Security, Privacy & Known Limitations
 
-- **Ephemeral In-Memory Storage:** Datasets and model runs live strictly in server RAM (`DATASETS` and `RUNS`) for single-session local/team use. All session data is cleared automatically when the server restarts or immediately via **Purge Data** (`DELETE /api/session/purge`).
+- **Ephemeral, Per-Sign-In Storage:** Datasets and model runs live strictly in server RAM, kept separately for each sign-in. One person cannot read, download, or purge another's data. Data is erased via **Purge Data** (`DELETE /api/session/purge`, which affects only your own data), when you sign out, after 2 hours of inactivity, or on server restart. Total memory use is capped (see *Session & Memory Limits* above).
 - **File-Size Limit:** Uploads are capped at **50 MB per file** (enforced both during upload buffering and Layer-1 validation).
 - **Safe Script Inspection:** `.py` files are parsed exclusively via Python's static `ast` module — arbitrary code is never executed, and `.pkl`/`.pickle`/executable uploads are rejected upfront.
-- **Network Binding:** `run.py` defaults to `HOST=0.0.0.0` (reachable on your local network). Set `HOST=127.0.0.1` when you only want loopback access from your own machine.
-- **No Built-In Authentication:** StrataForge is designed for local or trusted internal sessions; place it behind an authenticating reverse proxy if deploying to shared infrastructure.
+- **Network Binding:** `run.py` defaults to `HOST=127.0.0.1`, so only your own machine can reach it. Setting `HOST=0.0.0.0` exposes it to your network, and the server prints a warning on startup when you do.
+- **Authentication & Accounts:** Every API call except the health check and sign-in requires an account, and only administrators can create accounts (no public sign-up, no default password). Passwords are stored as salted **scrypt** hashes. Sign-in errors are generic (they never reveal whether an account exists), and repeated failures are throttled per account name and per address. Sign-ins use a random server-side token in an HttpOnly, SameSite=Strict cookie, expire after 2 hours idle or 12 hours in total, and are rotated on password change. Disabling, deleting or resetting an account signs it out at once. Requests from other websites that try to change state are refused, and pages cannot be framed.
+- **Audit Log:** Sign-ins (including failures), uploads (file name and size), model runs, purges and account changes are recorded with account, time and address, so misuse can be traced. File contents are never logged. Administrators can review it under **Users & Audit** or with `python manage_users.py audit`.
+- **Exposing It Beyond Your Machine:** Passwords travel with each sign-in, so serve the app over **HTTPS** (a reverse proxy such as Caddy or nginx) whenever it is reachable from other machines, and set `STRATAFORGE_SECURE_COOKIES=1`.
+- **Reproducibility Bundle:** For every run you can download a `.zip` holding `pipeline.py`, the exact data it reads, `requirements.txt` pinned to the library versions the platform used, `expected_results.json` and `SHA256SUMS`. Tabular files are included byte-for-byte. For `.docx`, `.pdf` and `.py` sources the script reads the table StrataForge extracted, so it is included as `extracted_table.csv` (with the original document alongside), and the script runs with no manual steps. The bundle is built from data still in memory, so download it before purging or signing out.
+- **Forecast Intervals:** All 95% forecast intervals are genuine prediction intervals. ARIMA and SARIMA use statsmodels' analytic intervals; Holt-Winters simulates 1,000 future paths from the fitted model; Lag-Feature ML refits from up to 8 past forecast origins and sizes each step's interval from the errors actually observed at that step (Student-t multiplier). The method used is shown with every forecast.
 
 ## Documentation & Project Structure
 
@@ -353,6 +399,7 @@ strataforge-analytics/
 ├── pyproject.toml         # PEP 621 project metadata, Python constraint & pytest config
 ├── requirements.txt       # Pinned minimum Python dependencies
 ├── LICENSE                # MIT License
+├── manage_users.py        # Account administration from the command line
 └── run.py                 # Local server entry point (HOST / PORT configurable)
 ```
 

@@ -504,11 +504,15 @@ def parse_uploaded_file(
                 if txt:
                     # Split into meaningful paragraphs if single page or keep page/paragraph chunks
                     paras = [p.strip() for p in re.split(r"\n\s*\n+", txt) if len(p.strip()) >= 20]
-                    if len(paras) >= 2:
-                        for p in paras:
-                            chunks.append({"page": idx + 1, "text": p})
-                    else:
-                        chunks.append({"page": idx + 1, "text": txt})
+                    if len(paras) < 2:
+                        # pypdf usually separates lines with single newlines and emits no blank
+                        # lines, so paragraph breaks are lost. Rejoin wrapped lines (repairing
+                        # words hyphenated across a line break) and use sentences instead.
+                        flowed = re.sub(r"\s+", " ", re.sub(r"(\w)-\n(\w)", r"\1\2", txt)).strip()
+                        sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(])", flowed) if len(s.strip()) >= 20]
+                        paras = sentences if len(sentences) >= 2 else [flowed]
+                    for p in paras:
+                        chunks.append({"page": idx + 1, "text": p})
             if not chunks:
                 raise ValueError("PDF contains no extractable text (it may be a scanned image-only PDF without OCR).")
             df = pd.DataFrame(chunks)
@@ -1353,13 +1357,17 @@ def scan_global_eligibility(df: pd.DataFrame, profile: Dict[str, Any]) -> Dict[s
         else:
             cat_stat["incompatible"] += 1
 
-    # Add recommended alternatives for incompatible models
+    # Recommend ready alternatives for incompatible models: same classification first
+    # (closest to what the user was trying to do), then the rest of the catalog
     for mid, res in per_model.items():
         if not res["compatible"]:
-            # Suggest up to 3 compatible models
+            own_cat = MODELS_BY_ID[mid]["category"]
+            ranked = [rm for rm in ready_models if MODELS_BY_ID[rm]["category"] == own_cat] + [
+                rm for rm in ready_models if MODELS_BY_ID[rm]["category"] != own_cat
+            ]
             res["recommended_alternatives"] = [
                 {"id": rm, "name": MODELS_BY_ID[rm]["name"], "category": CATEGORIES_BY_ID[MODELS_BY_ID[rm]["category"]]["short_name"]}
-                for rm in ready_models[:4]
+                for rm in ranked[:4]
             ]
 
     can_apply_any = len(ready_models) > 0

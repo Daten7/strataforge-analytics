@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import pandas as pd
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -20,10 +23,14 @@ from app.exports import (
     export_html_report,
     export_json_bytes,
     export_model_card_markdown,
+    export_reproducibility_bundle,
 )
+from app.codegen import DOCUMENT_EXTENSIONS, bundle_data_filename, table_schema
 from app.governance import GOVERNANCE_CONTENT
 from app.models_catalog import get_catalog_payload
 from app.samples import SAMPLE_CATALOG, generate_sample_bytes
+from app.auth import AUTH_COOKIE, GENERIC_LOGIN_ERROR, AuthError, AuthManager, generate_password
+from app.session_store import SessionStore
 from app.validator import (
     BLOCKED_UNSAFE_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
@@ -36,18 +43,160 @@ from app.validator import (
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 
-app = FastAPI(title=BRAND["name"], version=BRAND["version"])
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # First start: create the initial administrator (no default password is shipped)
+    AUTH.ensure_initial_admin()
+    yield
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# Ephemeral in-memory session storage (never persisted externally; supports instant one-click purge)
-DATASETS: Dict[str, Dict[str, Any]] = {}
-RUNS: Dict[str, Dict[str, Any]] = {}
+app = FastAPI(title=BRAND["name"], version=BRAND["version"], lifespan=lifespan)
+
+# The bundled UI is served from this same origin and needs no CORS. Cross-origin
+# access is off unless explicitly allowed (comma-separated origins).
+_cors_origins = [o.strip() for o in os.environ.get("STRATAFORGE_CORS_ORIGINS", "").split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["*"],
+    )
+
+# Ephemeral in-memory storage, isolated per signed-in session (never persisted externally)
+STORE = SessionStore()
+# Accounts, sign-in sessions, throttling and audit log (SQLite, see app/auth.py)
+AUTH = AuthManager()
+
+# Reachable without signing in. Everything else under /api/ needs a session.
+PUBLIC_API_PATHS = {"/api/health", "/api/auth/login"}
+# While an account must change its password, only these are allowed
+PASSWORD_CHANGE_PATHS = {"/api/auth/me", "/api/auth/logout", "/api/auth/change-password"}
+UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+SECURE_COOKIES = os.environ.get("STRATAFORGE_SECURE_COOKIES", "").strip().lower() in ("1", "true", "yes")
+
+
+def _client_address(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _origin_allowed(request: Request) -> bool:
+    """Reject state-changing requests sent by other websites (CSRF defence in depth).
+
+    Browsers attach an Origin header to cross-site POST/DELETE requests. Requests
+    without one (curl, scripts) are not browser-forged and are allowed.
+    """
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+    if origin in _cors_origins:
+        return True
+    # Behind a reverse proxy the public host may arrive as X-Forwarded-Host. A forged
+    # cross-site request cannot set that header (browsers would require a CORS preflight).
+    origin_host = urlsplit(origin).netloc.lower()
+    hosts = {request.headers.get("host") or ""}
+    hosts.update(h.strip() for h in (request.headers.get("x-forwarded-host") or "").split(","))
+    return origin_host in {h.lower() for h in hosts if h}
+
+
+def _set_auth_cookie(response: Response, request: Request, token: str) -> None:
+    response.set_cookie(
+        AUTH_COOKIE,
+        token,
+        httponly=True,
+        samesite="strict",
+        secure=SECURE_COOKIES or request.url.scheme == "https",
+        path="/",
+    )
+
+
+@app.middleware("http")
+async def authenticate_requests(request: Request, call_next):
+    """Require a signed-in session for the API, and add standard security headers.
+
+    Datasets and runs are stored under the session's private workspace id, so one
+    person cannot read, download or purge another person's data.
+    """
+    path = request.url.path
+    request.state.user = None
+    request.state.session_id = None
+    response: Optional[Response] = None
+
+    if path.startswith("/api/"):
+        if request.method in UNSAFE_METHODS and not _origin_allowed(request):
+            response = JSONResponse({"detail": "Cross-site request refused."}, status_code=403)
+        elif path not in PUBLIC_API_PATHS:
+            user, workspace_id, expired = AUTH.resolve(request.cookies.get(AUTH_COOKIE))
+            for ws in expired:
+                STORE.purge(ws)
+            if user is None and path == "/api/auth/me":
+                # Lets the page ask "am I signed in?" without logging an error
+                response = JSONResponse({"authenticated": False})
+            elif user is None:
+                response = JSONResponse({"detail": "Sign in required.", "code": "auth_required"}, status_code=401)
+            elif user["must_change_password"] and path not in PASSWORD_CHANGE_PATHS:
+                response = JSONResponse(
+                    {"detail": "Choose a new password before continuing.", "code": "password_change_required"},
+                    status_code=403,
+                )
+            else:
+                request.state.user = user
+                request.state.session_id = workspace_id
+
+    if response is None:
+        response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    if path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+def _sid(request: Request) -> str:
+    return request.state.session_id
+
+
+def _user(request: Request) -> Dict[str, Any]:
+    return request.state.user
+
+
+def _audit(request: Request, event: str, detail: str = "") -> None:
+    user = getattr(request.state, "user", None)
+    AUTH.audit(event, username=user["username"] if user else None, address=_client_address(request), detail=detail)
+
+
+def _require_admin(request: Request) -> Dict[str, Any]:
+    user = _user(request)
+    if not user or user["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Administrator access required.")
+    return user
+
+
+class LoginRequest(BaseModel):
+    username: str = ""
+    password: str = ""
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = ""
+    new_password: str = ""
+
+
+class CreateUserRequest(BaseModel):
+    username: str
+    role: str = "user"
+    password: Optional[str] = None
+
+
+class UserStatusRequest(BaseModel):
+    active: bool
+
+
+class UserRoleRequest(BaseModel):
+    role: str
 
 
 class ValidateModelRequest(BaseModel):
@@ -64,6 +213,7 @@ class RunModelRequest(BaseModel):
 
 
 def _ingest_bytes(
+    session_id: str,
     filename: str,
     raw: bytes,
     sheet_name: Optional[str] = None,
@@ -96,7 +246,7 @@ def _ingest_bytes(
     eligibility = scan_global_eligibility(df, profile)
 
     dataset_id = str(uuid.uuid4())[:12]
-    DATASETS[dataset_id] = {
+    STORE.add_dataset(session_id, dataset_id, {
         "dataset_id": dataset_id,
         "filename": filename,
         "raw": raw,
@@ -115,7 +265,7 @@ def _ingest_bytes(
         "warnings": parsed["warnings"],
         "profile": profile,
         "eligibility": eligibility,
-    }
+    })
 
     return {
         "valid": True,
@@ -173,6 +323,7 @@ def api_governance() -> Dict[str, Any]:
 
 @app.post("/api/upload")
 async def api_upload(
+    request: Request,
     file: UploadFile = File(...),
     sheet_name: Optional[str] = Form(None),
     docx_mode: str = Form("auto"),
@@ -180,40 +331,62 @@ async def api_upload(
     # Read at most MAX_UPLOAD_BYTES + 1 byte so oversized files are rejected cleanly without unbounded RAM use
     raw = await file.read(MAX_UPLOAD_BYTES + 1)
     filename = file.filename or "uploaded_file"
-    payload = _ingest_bytes(filename, raw, sheet_name=sheet_name, docx_mode=docx_mode)
+    payload = _ingest_bytes(_sid(request), filename, raw, sheet_name=sheet_name, docx_mode=docx_mode)
+    _audit(
+        request,
+        "upload",
+        f"file={filename!r} bytes={len(raw)} valid={payload['valid']}"
+        + (f" dataset={payload['dataset_id']}" if payload["valid"] else ""),
+    )
     return JSONResponse(content=payload, status_code=200)
 
 
 @app.post("/api/datasets/{dataset_id}/reparse")
-def api_reparse(dataset_id: str, sheet_name: Optional[str] = None, docx_mode: str = "auto") -> JSONResponse:
-    ds = DATASETS.get(dataset_id)
+def api_reparse(request: Request, dataset_id: str, sheet_name: Optional[str] = None, docx_mode: str = "auto") -> JSONResponse:
+    ds = STORE.get_dataset(_sid(request), dataset_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset session not found.")
-    payload = _ingest_bytes(ds["filename"], ds["raw"], sheet_name=sheet_name, docx_mode=docx_mode)
+    payload = _ingest_bytes(_sid(request), ds["filename"], ds["raw"], sheet_name=sheet_name, docx_mode=docx_mode)
     return JSONResponse(content=payload)
 
 
+@app.get("/api/datasets/{dataset_id}/table.csv")
+def api_download_table(request: Request, dataset_id: str) -> Response:
+    """The parsed (or, for documents, extracted) table exactly as the models see it."""
+    ds = STORE.get_dataset(_sid(request), dataset_id)
+    if not ds:
+        raise HTTPException(status_code=404, detail="Dataset session not found.")
+    stem = os.path.splitext(bundle_data_filename(ds["filename"]))[0] or "dataset"
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem)[:80] or "dataset"
+    return Response(
+        content=export_csv_bytes(ds["df"]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{safe_stem}_table.csv"'},
+    )
+
+
 @app.post("/api/samples/{sample_id}")
-def api_load_sample(sample_id: str) -> JSONResponse:
+def api_load_sample(request: Request, sample_id: str) -> JSONResponse:
     try:
         filename, raw = generate_sample_bytes(sample_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
-    payload = _ingest_bytes(filename, raw)
+    payload = _ingest_bytes(_sid(request), filename, raw)
+    _audit(request, "sample_loaded", f"sample={sample_id}")
     return JSONResponse(content=payload)
 
 
 @app.post("/api/validate-model")
-def api_validate_model(req: ValidateModelRequest) -> Dict[str, Any]:
-    ds = DATASETS.get(req.dataset_id)
+def api_validate_model(request: Request, req: ValidateModelRequest) -> Dict[str, Any]:
+    ds = STORE.get_dataset(_sid(request), req.dataset_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset session not found. Please upload your file again.")
     return validate_model_compatibility(ds["df"], ds["profile"], req.model_id, req.config)
 
 
 @app.post("/api/run")
-def api_run_model(req: RunModelRequest) -> Dict[str, Any]:
-    ds = DATASETS.get(req.dataset_id)
+def api_run_model(request: Request, req: RunModelRequest) -> Dict[str, Any]:
+    ds = STORE.get_dataset(_sid(request), req.dataset_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset session not found. Please upload your file again.")
     try:
@@ -228,6 +401,9 @@ def api_run_model(req: RunModelRequest) -> Dict[str, Any]:
                 "extension": ds["extension"],
                 "selected_sheet": ds["selected_sheet"],
                 "read_options": ds.get("read_options", {}),
+                # Document sources are re-read from a CSV copy of the extracted table;
+                # record its column types so the copy reads back identically
+                "table_schema": table_schema(ds["df"]) if ds["extension"] in DOCUMENT_EXTENSIONS else None,
             },
         )
     except ValueError as exc:
@@ -237,21 +413,25 @@ def api_run_model(req: RunModelRequest) -> Dict[str, Any]:
 
     run_id = str(uuid.uuid4())[:12]
     result["run_id"] = run_id
-    RUNS[run_id] = {
+    _audit(request, "model_run", f"model={req.model_id} dataset={req.dataset_id} run={run_id}")
+    STORE.add_run(_sid(request), run_id, {
         "run_id": run_id,
         "dataset_id": req.dataset_id,
+        # Keep the small dataset metadata the exports need, so a run stays downloadable
+        # even if its dataset is later evicted from memory
+        "dataset_meta": {"filename": ds["filename"], "profile": ds["profile"]},
         "result": result,
         "out_df": out_df,
-    }
+    })
     return result
 
 
 @app.get("/api/runs/{run_id}/download/{fmt}")
-def api_download_run(run_id: str, fmt: str) -> Response:
-    run_entry = RUNS.get(run_id)
+def api_download_run(request: Request, run_id: str, fmt: str) -> Response:
+    run_entry = STORE.get_run(_sid(request), run_id)
     if not run_entry:
         raise HTTPException(status_code=404, detail="Run not found or session was purged.")
-    ds = DATASETS.get(run_entry["dataset_id"], {})
+    ds = run_entry["dataset_meta"]
     res = run_entry["result"]
     base_name = f"{res['model_id']}_{run_id}"
 
@@ -283,6 +463,20 @@ def api_download_run(run_id: str, fmt: str) -> Response:
             media_type="text/markdown; charset=utf-8",
             headers={"Content-Disposition": f'attachment; filename="{base_name}_model_card.md"'},
         )
+    if fmt == "bundle":
+        dataset = STORE.get_dataset(_sid(request), run_entry["dataset_id"])
+        if not dataset:
+            raise HTTPException(
+                status_code=410,
+                detail="The dataset behind this run is no longer in memory, so its data cannot be bundled. "
+                "Upload the file again and re-run the model.",
+            )
+        data = export_reproducibility_bundle(res, dataset)
+        return Response(
+            content=data,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{base_name}_bundle.zip"'},
+        )
     if fmt == "python":
         data = res["python_code"].encode("utf-8")
         return Response(
@@ -294,18 +488,196 @@ def api_download_run(run_id: str, fmt: str) -> Response:
 
 
 @app.delete("/api/session/purge")
-def api_purge_session() -> Dict[str, Any]:
-    """Honor User Right to Immediate Erasure by wiping all in-memory datasets and model runs."""
-    n_ds = len(DATASETS)
-    n_runs = len(RUNS)
-    DATASETS.clear()
-    RUNS.clear()
+def api_purge_session(request: Request) -> Dict[str, Any]:
+    """Honor User Right to Immediate Erasure by wiping this session's datasets and model runs.
+
+    Only the caller's own session is erased; other visitors' sessions are untouched.
+    """
+    removed = STORE.purge(_sid(request))
+    _audit(request, "data_purged", f"datasets={removed['datasets']} runs={removed['runs']}")
     return {
         "purged": True,
-        "datasets_removed": n_ds,
-        "runs_removed": n_runs,
-        "message": "All uploaded datasets and model outputs have been permanently erased from server memory.",
+        "datasets_removed": removed["datasets"],
+        "runs_removed": removed["runs"],
+        "message": "All of your uploaded datasets and model outputs have been permanently erased from server memory.",
     }
+
+
+# ---------------------------------------------------------------------------
+# Sign-in, sign-out and password change
+# ---------------------------------------------------------------------------
+
+def _me_payload(user: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "authenticated": True,
+        "username": user["username"],
+        "role": user["role"],
+        "must_change_password": user["must_change_password"],
+    }
+
+
+@app.post("/api/auth/login")
+def api_login(request: Request, req: LoginRequest) -> Response:
+    address = _client_address(request)
+    user, retry_after = AUTH.authenticate(req.username, req.password, address)
+    if retry_after:
+        AUTH.audit("login_throttled", username=req.username[:64], address=address)
+        return JSONResponse(
+            {"detail": f"Too many failed sign-in attempts. Try again in {retry_after} seconds."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+    if user is None:
+        AUTH.audit("login_failed", username=req.username[:64], address=address)
+        return JSONResponse({"detail": GENERIC_LOGIN_ERROR}, status_code=401)
+
+    # A fresh token on every sign-in; any session this browser had before is ended
+    old_workspace = AUTH.end_session(request.cookies.get(AUTH_COOKIE))
+    if old_workspace:
+        STORE.purge(old_workspace)
+    token = AUTH.start_session(user["username"])
+    AUTH.audit("login", username=user["username"], address=address)
+    response = JSONResponse(_me_payload(user))
+    _set_auth_cookie(response, request, token)
+    return response
+
+
+@app.post("/api/auth/logout")
+def api_logout(request: Request) -> Response:
+    workspace = AUTH.end_session(request.cookies.get(AUTH_COOKIE))
+    removed = STORE.purge(workspace) if workspace else {"datasets": 0, "runs": 0}
+    _audit(request, "logout")
+    response = JSONResponse({"signed_out": True, "datasets_removed": removed["datasets"], "runs_removed": removed["runs"]})
+    response.delete_cookie(AUTH_COOKIE, path="/")
+    return response
+
+
+@app.get("/api/auth/me")
+def api_me(request: Request) -> Dict[str, Any]:
+    return _me_payload(_user(request))
+
+
+@app.post("/api/auth/change-password")
+def api_change_password(request: Request, req: ChangePasswordRequest) -> Response:
+    user = _user(request)
+    address = _client_address(request)
+    # Re-check the current password (throttled like a sign-in)
+    checked, retry_after = AUTH.authenticate(user["username"], req.current_password, address)
+    if retry_after:
+        return JSONResponse(
+            {"detail": f"Too many failed attempts. Try again in {retry_after} seconds."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+    if checked is None:
+        _audit(request, "password_change_failed")
+        raise HTTPException(status_code=400, detail="The current password is not correct.")
+    if req.new_password == req.current_password:
+        raise HTTPException(status_code=400, detail="Choose a password different from the current one.")
+    token = request.cookies.get(AUTH_COOKIE)
+    try:
+        ended = AUTH.set_password(user["username"], req.new_password, keep_token=token)
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    # Other sessions of this account are signed out and their data erased; this
+    # browser stays signed in, with its data, under a new token
+    for ws in ended:
+        STORE.purge(ws)
+    new_token = AUTH.rotate_session(token) or AUTH.start_session(user["username"])
+    _audit(request, "password_changed")
+    response = JSONResponse({"changed": True, **_me_payload(AUTH.get_user(user["username"]))})
+    _set_auth_cookie(response, request, new_token)
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Account administration (administrators only)
+# ---------------------------------------------------------------------------
+
+def _admin_user_payload(u: Dict[str, Any]) -> Dict[str, Any]:
+    public = {k: v for k, v in u.items() if k != "auth_epoch"}
+    return {**public, "active_sessions": AUTH.active_session_count(u["username"])}
+
+
+@app.get("/api/admin/users")
+def api_admin_list_users(request: Request) -> Dict[str, Any]:
+    _require_admin(request)
+    return {"users": [_admin_user_payload(u) for u in AUTH.list_users()]}
+
+
+@app.post("/api/admin/users")
+def api_admin_create_user(request: Request, req: CreateUserRequest) -> Dict[str, Any]:
+    admin = _require_admin(request)
+    temporary = None
+    password = req.password
+    if not password:
+        password = temporary = generate_password()
+    try:
+        # An administrator-chosen or generated password is temporary: the person
+        # picks their own at first sign-in, so the administrator never knows it
+        user = AUTH.create_user(req.username, password, role=req.role, must_change_password=True, created_by=admin["username"])
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _audit(request, "account_created", f"account={user['username']} role={user['role']}")
+    return {"user": _admin_user_payload(user), "temporary_password": temporary}
+
+
+def _end_workspaces(workspaces: List[str]) -> None:
+    for ws in workspaces:
+        STORE.purge(ws)
+
+
+@app.post("/api/admin/users/{username}/reset-password")
+def api_admin_reset_password(request: Request, username: str) -> Dict[str, Any]:
+    _require_admin(request)
+    temporary = generate_password()
+    try:
+        _end_workspaces(AUTH.set_password(username, temporary, must_change_password=True))
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _audit(request, "password_reset", f"account={username}")
+    return {"user": _admin_user_payload(AUTH.get_user(username)), "temporary_password": temporary}
+
+
+@app.post("/api/admin/users/{username}/status")
+def api_admin_set_status(request: Request, username: str, req: UserStatusRequest) -> Dict[str, Any]:
+    _require_admin(request)
+    try:
+        _end_workspaces(AUTH.set_active(username, req.active))
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _audit(request, "account_enabled" if req.active else "account_disabled", f"account={username}")
+    return {"user": _admin_user_payload(AUTH.get_user(username))}
+
+
+@app.post("/api/admin/users/{username}/role")
+def api_admin_set_role(request: Request, username: str, req: UserRoleRequest) -> Dict[str, Any]:
+    _require_admin(request)
+    try:
+        AUTH.set_role(username, req.role)
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _audit(request, "role_changed", f"account={username} role={req.role}")
+    return {"user": _admin_user_payload(AUTH.get_user(username))}
+
+
+@app.delete("/api/admin/users/{username}")
+def api_admin_delete_user(request: Request, username: str) -> Dict[str, Any]:
+    admin = _require_admin(request)
+    if username.strip().lower() == admin["username"]:
+        raise HTTPException(status_code=400, detail="You cannot delete your own account.")
+    try:
+        _end_workspaces(AUTH.delete_user(username))
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _audit(request, "account_deleted", f"account={username}")
+    return {"deleted": True}
+
+
+@app.get("/api/admin/audit")
+def api_admin_audit(request: Request, limit: int = 200, username: Optional[str] = None) -> Dict[str, Any]:
+    _require_admin(request)
+    return {"events": AUTH.audit_events(limit=limit, username=username)}
 
 
 # Serve static frontend assets

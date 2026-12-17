@@ -94,7 +94,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
+  gap: 14px;
   flex-wrap: wrap;
 }
 
@@ -149,7 +149,7 @@ body {
   font-family: var(--font-sans);
   font-size: 13.5px;
   font-weight: 600;
-  padding: 8px 14px;
+  padding: 8px 12px;
   border-radius: var(--radius-sm);
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease;
@@ -169,6 +169,7 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  margin-left: auto;
 }
 
 /* ==================== BUTTONS & INPUTS ==================== */
@@ -1365,4 +1366,190 @@ body {
   .charts-grid {
     grid-template-columns: 1fr;
   }
+}
+
+/* ==================== SIGN-IN, ACCOUNT & ADMINISTRATION ==================== */
+body.is-locked > :not(.auth-screen):not(.toast) {
+  display: none !important;
+}
+
+.auth-screen {
+  display: none;
+  min-height: 100vh;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background:
+    radial-gradient(circle at 20% 10%, var(--accent-soft), transparent 55%),
+    var(--bg-canvas);
+}
+
+body.is-locked .auth-screen {
+  display: flex;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 400px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  padding: 30px 28px 24px;
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 20px;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.auth-form[hidden] {
+  display: none;
+}
+
+.auth-title {
+  font-family: var(--font-serif);
+  font-size: 26px;
+  font-weight: 600;
+  margin: 0;
+}
+
+.auth-lead,
+.auth-foot {
+  margin: -6px 0 2px;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+.auth-foot {
+  margin: 2px 0 0;
+  text-align: center;
+}
+
+.auth-error {
+  padding: 9px 12px;
+  background: var(--err-soft);
+  color: var(--err);
+  border: 1px solid #f3c4c0;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+}
+
+.auth-alt-actions {
+  display: flex;
+  justify-content: center;
+  gap: 18px;
+  font-size: 13px;
+}
+
+.auth-alt-actions .link-btn[hidden] {
+  display: none;
+}
+
+.user-menu {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 8px;
+  margin-left: 0;
+  border-left: 1px solid var(--border-hairline);
+}
+
+.user-chip {
+  appearance: none;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.user-chip:hover {
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+}
+
+.user-chip .role-tag {
+  margin-left: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  padding: 2px 6px;
+  border-radius: 999px;
+}
+
+.admin-create-form {
+  display: grid;
+  grid-template-columns: minmax(180px, 280px) minmax(140px, 200px) auto;
+  gap: 12px;
+  align-items: end;
+  justify-content: start;
+}
+
+.admin-secret {
+  margin-top: 14px;
+  padding: 12px 14px;
+  background: var(--warn-soft);
+  border: 1px solid #f0d9b0;
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+  color: var(--ink-primary);
+}
+
+.admin-secret code {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  background: var(--bg-surface);
+  padding: 2px 8px;
+  border-radius: 4px;
+  user-select: all;
+}
+
+.admin-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.admin-actions .btn {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+
+.admin-audit-scroll {
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+@media (max-width: 720px) {
+  .admin-create-form {
+    grid-template-columns: 1fr;
+  }
+  .user-menu {
+    border-left: none;
+    padding-left: 0;
+  }
+}
+
+.nav-tab[hidden],
+.btn[hidden] {
+  display: none;
 }

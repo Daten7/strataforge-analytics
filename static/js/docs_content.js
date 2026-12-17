@@ -22,7 +22,7 @@ window.renderDocumentation = function renderDocumentation(container) {
         <li><strong>Input Your Data:</strong> On the <em>Workbench</em> tab, click <strong>Select File from Computer</strong> (or drag a file into the drop zone). Want to practice first? Click any built-in sample dataset on the right.</li>
         <li><strong>Check the Validation Report:</strong> Immediately after upload, the platform runs a 4-layer inspection and tells you whether your file is valid, scores its <em>Data Readiness (0–100)</em>, scans for private personal data (PII), and shows how many of the 62 models can run on it.</li>
         <li><strong>Pick a Model &amp; Configure:</strong> Filter models by classification or select <em>Compatible Only</em>. Click a model to verify its Data Contract, confirm the target/date/text column if needed, and click <strong>Validate &amp; Apply Model</strong>.</li>
-        <li><strong>Inspect &amp; Download:</strong> Review the plain-English summary, diagnostic charts, and prediction table. Click any export button to download the output <code>.csv</code>, executive <code>.html</code> report, metrics <code>.json</code>, standardized Model Card <code>.md</code>, or reproducible Python script <code>.py</code>.</li>
+        <li><strong>Inspect &amp; Download:</strong> Review the plain-English summary, diagnostic charts, and prediction table. Click any export button to download the output <code>.csv</code>, executive <code>.html</code> report, metrics <code>.json</code>, standardized Model Card <code>.md</code>, reproducible Python script <code>.py</code>, or the <strong>Reproducibility Bundle</strong> <code>.zip</code> (script plus data, ready to run).</li>
       </ol>
 
       <h2 id="doc-formats">2. Supported File Formats &amp; How Validation Works</h2>
@@ -140,14 +140,16 @@ window.renderDocumentation = function renderDocumentation(container) {
       </ul>
 
       <h2 id="doc-exports">6. Downloading Outputs &amp; Avoiding Vendor Lock-In</h2>
-      <p>After any model finishes, five download options appear at the top of the Results panel:</p>
+      <p>After any model finishes, six download options appear at the top of the Results panel:</p>
       <ul>
         <li><strong>Output Table (.csv):</strong> Your dataset enriched with predictions, probabilities, residuals, cluster labels, anomaly scores, latent components, forecasts, or discovered rules.</li>
         <li><strong>Executive Report (.html):</strong> A self-contained printable report with KPIs, tables, Leakage Audit, Model Card, and Python code.</li>
         <li><strong>Full Results Package (.json):</strong> Structured machine-readable payload for downstream engineering pipelines.</li>
         <li><strong>Model Card (.md):</strong> Ready-to-commit Markdown transparency card documenting intended use, metrics, and caveats.</li>
         <li><strong>Reproducible Python Script (.py):</strong> Clean open-source code so you own your workflow with zero lock-in.</li>
+        <li><strong>Reproducibility Bundle (.zip):</strong> The Python script together with the exact data it reads, a <code>requirements.txt</code> pinned to the library versions used, the expected metrics, and SHA-256 checksums. Unzip it and run <code>python pipeline.py</code>: no editing needed. For Word, PDF and Python sources the bundle includes the table StrataForge extracted (<code>extracted_table.csv</code>) next to your original document. Download it before purging or signing out, because it is built from data still in memory.</li>
       </ul>
+      <p>You can also download the parsed table itself (<strong>Download Parsed / Extracted Table (.csv)</strong> in the Validation report) to see exactly what the models received.</p>
 
       <h2 id="doc-troubleshooting">7. Fixing Common Validation Errors</h2>
       <ul>
@@ -164,7 +166,8 @@ window.renderDocumentation = function renderDocumentation(container) {
         <li><strong>Frontend &amp; Charts:</strong> Vanilla HTML5, CSS3, ES6+ JavaScript, and a custom zero-dependency HiDPI HTML5 Canvas scientific charting engine.</li>
         <li><strong>Data Ingestion:</strong> <code>pandas</code>, <code>numpy</code>, <code>pyarrow</code>, <code>openpyxl</code>, <code>xlrd</code>, <code>python-docx</code>, <code>pypdf</code>, <code>chardet</code>, and Python stdlib <code>sqlite3</code> / <code>ast</code>.</li>
         <li><strong>Modeling &amp; Statistics:</strong> <code>scikit-learn</code>, <code>xgboost</code>, <code>lightgbm</code>, <code>statsmodels</code>, <code>scipy</code>, <code>lifelines</code>, and <code>mlxtend</code>.</li>
-        <li><strong>Operational Limits:</strong> Uploads are capped at <strong>50 MB per file</strong>. Uploaded datasets and model runs are kept strictly in ephemeral server memory (never written to an external database) and are cleared on server restart or when you click <strong>Purge Data</strong>.</li>
+        <li><strong>Operational Limits:</strong> Uploads are capped at <strong>50 MB per file</strong>. Uploaded datasets and model runs are kept strictly in ephemeral server memory (never written to an external database), separately for each sign-in. They are cleared when you click <strong>Purge Data</strong>, when you sign out, after 2 hours of inactivity, or on server restart. Each sign-in keeps your 10 most recent datasets and 50 most recent model runs.</li>
+        <li><strong>Accounts &amp; Security:</strong> Signing in is required. Administrators create accounts (there is no public sign-up); new and reset passwords are one-time and must be replaced at first sign-in. Passwords are stored as salted scrypt hashes, repeated failed sign-ins are slowed down, and sign-ins expire after 2 hours idle or 12 hours in total. Sign-ins, uploads (file name and size, never contents), model runs and account changes are recorded in an audit log that administrators can review under <strong>Users &amp; Audit</strong>.</li>
       </ul>
     </article>
   `;
