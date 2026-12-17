@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import re
 import uuid
-from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urlsplit
 
 import pandas as pd
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -29,7 +30,7 @@ from app.codegen import DOCUMENT_EXTENSIONS, bundle_data_filename, table_schema
 from app.governance import GOVERNANCE_CONTENT
 from app.models_catalog import get_catalog_payload
 from app.samples import SAMPLE_CATALOG, generate_sample_bytes
-from app.auth import AUTH_COOKIE, GENERIC_LOGIN_ERROR, AuthError, AuthManager, generate_password
+from app.auth import AUTH_COOKIE, GENERIC_LOGIN_ERROR, AuthError, AuthManager, generate_password, signup_enabled
 from app.session_store import SessionStore
 from app.validator import (
     BLOCKED_UNSAFE_EXTENSIONS,
@@ -70,10 +71,24 @@ STORE = SessionStore()
 AUTH = AuthManager()
 
 # Reachable without signing in. Everything else under /api/ needs a session.
-PUBLIC_API_PATHS = {"/api/health", "/api/auth/login"}
+PUBLIC_API_PATHS = {"/api/health", "/api/auth/login", "/api/auth/register"}
 # While an account must change its password, only these are allowed
 PASSWORD_CHANGE_PATHS = {"/api/auth/me", "/api/auth/logout", "/api/auth/change-password"}
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+# Only this site's own scripts may run (blocks injected scripts even if escaping were
+# ever missed); fonts come from Google Fonts; no framing, plugins or foreign forms.
+CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com",
+    "img-src 'self' data: blob:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+])
 SECURE_COOKIES = os.environ.get("STRATAFORGE_SECURE_COOKIES", "").strip().lower() in ("1", "true", "yes")
 
 
@@ -132,7 +147,7 @@ async def authenticate_requests(request: Request, call_next):
                 STORE.purge(ws)
             if user is None and path == "/api/auth/me":
                 # Lets the page ask "am I signed in?" without logging an error
-                response = JSONResponse({"authenticated": False})
+                response = JSONResponse({"authenticated": False, "signup_enabled": signup_enabled()})
             elif user is None:
                 response = JSONResponse({"detail": "Sign in required.", "code": "auth_required"}, status_code=401)
             elif user["must_change_password"] and path not in PASSWORD_CHANGE_PATHS:
@@ -148,11 +163,83 @@ async def authenticate_requests(request: Request, call_next):
         response = await call_next(request)
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+    if path in ("/docs", "/redoc"):
+        # FastAPI's interactive API docs load their scripts from a CDN
+        response.headers.setdefault("Content-Security-Policy", "frame-ancestors 'none'")
+    else:
+        response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+    if SECURE_COOKIES or request.url.scheme == "https":
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000")
     response.headers.setdefault("Referrer-Policy", "same-origin")
     if path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
     return response
+
+
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+# Request bodies are capped before they are read: uploads get the file limit plus room
+# for the multipart envelope; every other endpoint takes small JSON only.
+UPLOAD_PATHS = {"/api/upload"}
+MAX_UPLOAD_BODY = MAX_UPLOAD_BYTES + 1024 * 1024
+MAX_JSON_BODY = 1024 * 1024
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+class BodySizeLimitMiddleware:
+    """Refuse oversized request bodies instead of buffering them to memory or disk."""
+
+    def __init__(self, asgi_app) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        limit = MAX_UPLOAD_BODY if scope["path"] in UPLOAD_PATHS else MAX_JSON_BODY
+        declared = dict(scope.get("headers") or []).get(b"content-length")
+        if declared is not None and declared.isdigit() and int(declared) > limit:
+            response = JSONResponse(
+                {"detail": f"Request too large (limit {limit // (1024 * 1024)} MB)."}, status_code=413
+            )
+            return await response(scope, receive, send)
+
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    # Body sent without a length (chunked): stop reading; the endpoint
+                    # then fails to parse the body and answers 400
+                    raise _BodyTooLarge()
+            return message
+
+        return await self.app(scope, limited_receive, send)
+
+
+app.add_middleware(BodySizeLimitMiddleware)
+
+
+@contextmanager
+def _rate_limited(request: Request, limiter, action: str) -> Iterator[None]:
+    """Per-account limit on expensive actions (open sign-up makes abuse cheap)."""
+    username = _user(request)["username"]
+    wait = limiter.acquire(username)
+    if wait:
+        _audit(request, "rate_limited", action)
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many {action} requests from your account. Try again in {wait} seconds.",
+            headers={"Retry-After": str(wait)},
+        )
+    try:
+        yield
+    finally:
+        limiter.release(username)
 
 
 def _sid(request: Request) -> str:
@@ -176,6 +263,11 @@ def _require_admin(request: Request) -> Dict[str, Any]:
 
 
 class LoginRequest(BaseModel):
+    username: str = ""
+    password: str = ""
+
+
+class RegisterRequest(BaseModel):
     username: str = ""
     password: str = ""
 
@@ -289,9 +381,6 @@ def _ingest_bytes(
     }
 
 
-MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-
-
 @app.get("/api/health")
 def api_health() -> Dict[str, Any]:
     return {
@@ -331,7 +420,11 @@ async def api_upload(
     # Read at most MAX_UPLOAD_BYTES + 1 byte so oversized files are rejected cleanly without unbounded RAM use
     raw = await file.read(MAX_UPLOAD_BYTES + 1)
     filename = file.filename or "uploaded_file"
-    payload = _ingest_bytes(_sid(request), filename, raw, sheet_name=sheet_name, docx_mode=docx_mode)
+    with _rate_limited(request, AUTH.upload_limiter, "upload"):
+        # Parsing is CPU-bound: run it in the thread pool so other users are not blocked
+        payload = await run_in_threadpool(
+            _ingest_bytes, _sid(request), filename, raw, sheet_name=sheet_name, docx_mode=docx_mode
+        )
     _audit(
         request,
         "upload",
@@ -346,7 +439,8 @@ def api_reparse(request: Request, dataset_id: str, sheet_name: Optional[str] = N
     ds = STORE.get_dataset(_sid(request), dataset_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset session not found.")
-    payload = _ingest_bytes(_sid(request), ds["filename"], ds["raw"], sheet_name=sheet_name, docx_mode=docx_mode)
+    with _rate_limited(request, AUTH.upload_limiter, "upload"):
+        payload = _ingest_bytes(_sid(request), ds["filename"], ds["raw"], sheet_name=sheet_name, docx_mode=docx_mode)
     return JSONResponse(content=payload)
 
 
@@ -371,7 +465,8 @@ def api_load_sample(request: Request, sample_id: str) -> JSONResponse:
         filename, raw = generate_sample_bytes(sample_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
-    payload = _ingest_bytes(_sid(request), filename, raw)
+    with _rate_limited(request, AUTH.upload_limiter, "upload"):
+        payload = _ingest_bytes(_sid(request), filename, raw)
     _audit(request, "sample_loaded", f"sample={sample_id}")
     return JSONResponse(content=payload)
 
@@ -390,24 +485,27 @@ def api_run_model(request: Request, req: RunModelRequest) -> Dict[str, Any]:
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset session not found. Please upload your file again.")
     try:
-        result, out_df = run_model(
-            df=ds["df"],
-            filename=ds["filename"],
-            profile=ds["profile"],
-            model_id=req.model_id,
-            config=req.config,
-            params=req.params,
-            source={
-                "extension": ds["extension"],
-                "selected_sheet": ds["selected_sheet"],
-                "read_options": ds.get("read_options", {}),
-                # Document sources are re-read from a CSV copy of the extracted table;
-                # record its column types so the copy reads back identically
-                "table_schema": table_schema(ds["df"]) if ds["extension"] in DOCUMENT_EXTENSIONS else None,
-            },
-        )
+        with _rate_limited(request, AUTH.run_limiter, "model run"):
+            result, out_df = run_model(
+                df=ds["df"],
+                filename=ds["filename"],
+                profile=ds["profile"],
+                model_id=req.model_id,
+                config=req.config,
+                params=req.params,
+                source={
+                    "extension": ds["extension"],
+                    "selected_sheet": ds["selected_sheet"],
+                    "read_options": ds.get("read_options", {}),
+                    # Document sources are re-read from a CSV copy of the extracted table;
+                    # record its column types so the copy reads back identically
+                    "table_schema": table_schema(ds["df"]) if ds["extension"] in DOCUMENT_EXTENSIONS else None,
+                },
+            )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Model execution encountered an error: {exc}")
 
@@ -536,7 +634,44 @@ def api_login(request: Request, req: LoginRequest) -> Response:
     if old_workspace:
         STORE.purge(old_workspace)
     token = AUTH.start_session(user["username"])
+    for ws in AUTH.take_ended_workspaces():
+        STORE.purge(ws)
     AUTH.audit("login", username=user["username"], address=address)
+    response = JSONResponse(_me_payload(user))
+    _set_auth_cookie(response, request, token)
+    return response
+
+
+@app.post("/api/auth/register")
+def api_register(request: Request, req: RegisterRequest) -> Response:
+    """Create your own account and sign in straight away (no approval step).
+
+    New accounts are ordinary users; only an administrator can grant admin rights.
+    """
+    if not signup_enabled():
+        raise HTTPException(status_code=403, detail="Self sign-up is turned off. Ask an administrator for an account.")
+    address = _client_address(request)
+    retry_after = AUTH.signups.retry_after(address)
+    if retry_after:
+        AUTH.audit("signup_throttled", username=req.username[:64], address=address)
+        return JSONResponse(
+            {"detail": f"Too many accounts were created from your network recently. Try again in {retry_after} seconds."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+    try:
+        user = AUTH.create_user(req.username, req.password, role="user", created_by="self sign-up")
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    AUTH.signups.record(address)
+
+    old_workspace = AUTH.end_session(request.cookies.get(AUTH_COOKIE))
+    if old_workspace:
+        STORE.purge(old_workspace)
+    token = AUTH.start_session(user["username"])
+    for ws in AUTH.take_ended_workspaces():
+        STORE.purge(ws)
+    AUTH.audit("account_registered", username=user["username"], address=address)
     response = JSONResponse(_me_payload(user))
     _set_auth_cookie(response, request, token)
     return response

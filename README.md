@@ -26,7 +26,7 @@ A research-grounded, leakage-guarded data science platform where users upload lo
   - **Leakage Guard Engine** (*Kapoor & Narayanan, Patterns 2023*) — Train-only preprocessing pipelines, chronological time-series splits, target-leakage alerts, and Leakage Audits.
   - **Automated Transparency** — Standardized **Model Cards** (*Mitchell et al., FAT\* 2019*) and **Dataset Datasheets** (*Gebru et al., CACM 2021*).
   - **Zero Vendor Lock-In** — Download output `.csv`, Executive `.html` report, `.json` metrics, `.md` Model Card, reproducible `.py` pipeline code, and a **Reproducibility Bundle** (`.zip`: the script plus the exact data it reads, pinned library versions, expected metrics and checksums).
-  - **Accounts & Audit Log** — Sign-in required; administrators create accounts (no public sign-up), and sign-ins, uploads, model runs and account changes are recorded.
+  - **Accounts & Audit Log** — Sign-in required; anyone can create an account and start right away, administrators can disable or delete any account, and sign-ins, uploads, model runs and account changes are recorded.
 - **Onboarding, Plain-Language Docs & Legal Governance**
   - Interactive 4-step First-Visit Quick Guide.
   - Simple & Advanced plain-language Documentation.
@@ -260,11 +260,12 @@ Open **`http://localhost:8000`** in your browser. On the very first start, sign 
 
 ## First Sign-In & Managing Accounts
 
-StrataForge requires signing in. There is **no public sign-up**: administrators create every account.
+StrataForge requires signing in. Anyone can **create their own account** from the sign-in screen and use it immediately; no approval is needed. Administrators manage accounts afterwards (disable, delete, reset passwords, change roles).
 
 - **First start:** if no accounts exist, the server creates an administrator named `admin` with a random one-time password and prints it **once** in the terminal. Sign in with it at `http://localhost:8000`; you will be asked to choose your own password (at least 12 characters) before continuing. No default password is ever shipped.
 - **Choosing the first administrator yourself:** set `STRATAFORGE_ADMIN_USERNAME` and `STRATAFORGE_ADMIN_PASSWORD` before the first start (used only while no account exists).
-- **Adding people:** in the app, open **Users & Audit** (administrators only) and create an account. A one-time password is shown once; share it privately. The person must replace it at first sign-in, so administrators never know anyone's real password.
+- **Self sign-up:** on the sign-in screen, choose **Create an account**. New accounts are ordinary users; only an administrator can make someone an administrator. To limit abuse, one network address can create at most 5 accounts per hour (`STRATAFORGE_SIGNUPS_PER_HOUR`). Set `STRATAFORGE_ALLOW_SIGNUP=0` to turn self sign-up off.
+- **Adding people yourself:** in the app, open **Admin** (administrators only) and create an account. A one-time password is shown once; share it privately. The person must replace it at first sign-in, so administrators never know anyone's real password.
 - **From the command line** (works while the server runs; changes apply immediately):
   ```bash
   python manage_users.py list
@@ -298,6 +299,7 @@ StrataForge requires signing in. There is **no public sign-up**: administrators 
     PORT=8080 python run.py
     ```
 - **Session & Memory Limits:** Optional environment variables tune sign-ins and the in-memory store: `STRATAFORGE_SESSION_TTL_MINUTES` (idle minutes before you are signed out and your data erased, default `120`), `STRATAFORGE_SESSION_MAX_HOURS` (sign-in lifetime even when active, default `12`), `STRATAFORGE_MAX_DATASETS` / `STRATAFORGE_MAX_RUNS` (kept per session, default `10` / `50`), `STRATAFORGE_MAX_SESSIONS` (default `100`), and `STRATAFORGE_MAX_STORE_MB` (total memory budget, default `2048`; least recently used data is evicted first).
+- **Abuse & Resource Limits:** Each account may run 20 models and make 20 uploads per minute, with at most 2 model runs in progress (`STRATAFORGE_RUNS_PER_MINUTE`, `STRATAFORGE_UPLOADS_PER_MINUTE`, `STRATAFORGE_CONCURRENT_RUNS_PER_USER`), and hold 5 simultaneous sign-ins (`STRATAFORGE_MAX_SIGNINS_PER_USER`; the oldest is signed out). Uploads may unpack to at most 300 MB (`STRATAFORGE_MAX_UNPACKED_MB`) and 30 million cells (`STRATAFORGE_MAX_CELLS`); PDFs are limited to 1,000 pages (`STRATAFORGE_MAX_PDF_PAGES`) and `.py` scripts to 5 MB.
 - **HTTPS & Reverse Proxies:** When the app is served over HTTPS by a reverse proxy, set `STRATAFORGE_SECURE_COOKIES=1` so the sign-in cookie is only ever sent over HTTPS. The proxy must pass the original `Host` (or `X-Forwarded-Host`) header, or browsers' sign-in and upload requests are refused as cross-site. Sign-in throttling uses the client address from `X-Forwarded-For` when the proxy runs on the same machine; for a proxy elsewhere, set uvicorn's `FORWARDED_ALLOW_IPS` to its address.
 - **Cross-Origin Access:** The bundled UI needs no CORS. To let a web app on another origin call the API, list its origins in `STRATAFORGE_CORS_ORIGINS` (comma-separated).
 
@@ -322,6 +324,7 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 | --- | --- | --- |
 | `GET` | `/api/health` | Health check returning service status and version (no sign-in needed) |
 | `POST` | `/api/auth/login` | Sign in with `{"username", "password"}`; sets the `sf_session` cookie |
+| `POST` | `/api/auth/register` | Create your own account (`username`, `password`) and sign in straight away |
 | `POST` | `/api/auth/logout` | Sign out and erase the session's in-memory data |
 | `GET` | `/api/auth/me` | The signed-in account |
 | `POST` | `/api/auth/change-password` | Change your password (`current_password`, `new_password`) |
@@ -339,7 +342,7 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 | `GET`, `POST`, `DELETE` | `/api/admin/users…` | Administrators: list, create, reset password, enable/disable, change role, delete accounts |
 | `GET` | `/api/admin/audit` | Administrators: recent audit events (`limit`, `username`) |
 
-Every endpoint except `/api/health` and `/api/auth/login` requires signing in. Datasets and runs belong to the sign-in that created them. API clients sign in first and then resend the `sf_session` cookie, for example:
+Every endpoint except `/api/health`, `/api/auth/login` and `/api/auth/register` requires signing in. Datasets and runs belong to the sign-in that created them. API clients sign in first and then resend the `sf_session` cookie, for example:
 
 ```python
 import requests
@@ -379,8 +382,12 @@ Or invoke `pytest` directly from the virtual environment without activating:
 - **File-Size Limit:** Uploads are capped at **50 MB per file** (enforced both during upload buffering and Layer-1 validation).
 - **Safe Script Inspection:** `.py` files are parsed exclusively via Python's static `ast` module — arbitrary code is never executed, and `.pkl`/`.pickle`/executable uploads are rejected upfront.
 - **Network Binding:** `run.py` defaults to `HOST=127.0.0.1`, so only your own machine can reach it. Setting `HOST=0.0.0.0` exposes it to your network, and the server prints a warning on startup when you do.
-- **Authentication & Accounts:** Every API call except the health check and sign-in requires an account, and only administrators can create accounts (no public sign-up, no default password). Passwords are stored as salted **scrypt** hashes. Sign-in errors are generic (they never reveal whether an account exists), and repeated failures are throttled per account name and per address. Sign-ins use a random server-side token in an HttpOnly, SameSite=Strict cookie, expire after 2 hours idle or 12 hours in total, and are rotated on password change. Disabling, deleting or resetting an account signs it out at once. Requests from other websites that try to change state are refused, and pages cannot be framed.
-- **Audit Log:** Sign-ins (including failures), uploads (file name and size), model runs, purges and account changes are recorded with account, time and address, so misuse can be traced. File contents are never logged. Administrators can review it under **Users & Audit** or with `python manage_users.py audit`.
+- **Authentication & Accounts:** Every API call except the health check and sign-in requires an account, and anyone can create their own ordinary account (rate-limited per address; only administrators grant admin rights, and there is no default password). Passwords are stored as salted **scrypt** hashes. Sign-in errors are generic (they never reveal whether an account exists), and repeated failures are throttled per account name and per address. Sign-ins use a random server-side token in an HttpOnly, SameSite=Strict cookie, expire after 2 hours idle or 12 hours in total, and are rotated on password change. Disabling, deleting or resetting an account signs it out at once. Requests from other websites that try to change state are refused, and pages cannot be framed.
+- **Self Sign-Up Safeguards:** New accounts are always ordinary users. One network address can create at most 5 accounts per hour, common or all-digit passwords are refused, and administrators can disable or delete any account at once (`STRATAFORGE_ALLOW_SIGNUP=0` turns sign-up off).
+- **Resource Limits:** Request bodies are capped before they are read (about 51 MB for uploads, 1 MB elsewhere). Excel and Word files are checked for "decompression bombs" before parsing: anything that unpacks beyond 300 MB, or is compressed more than 100x, is refused, as are Parquet/Feather files holding more than 30 million cells and PDFs over 1,000 pages. File parsing runs off the main event loop, so one large upload does not stall other users. Model runs and uploads are rate-limited per account (see *Abuse & Resource Limits* above).
+- **Browser Protections:** A Content Security Policy allows only the site's own scripts (so injected markup cannot run), blocks framing and plugins, and API responses are never cached. Strict-Transport-Security is sent when served over HTTPS.
+- **Dependencies:** Minimum versions in `requirements.txt` exclude releases with published vulnerabilities in the libraries that handle untrusted input (`pypdf`, `python-multipart`, `starlette`, `pyarrow`, `lightgbm`). Re-check periodically with `pip install pip-audit && pip-audit -r requirements.txt`.
+- **Audit Log:** Sign-ins (including failures), uploads (file name and size), model runs, purges and account changes are recorded with account, time and address, so misuse can be traced. File contents are never logged. Administrators can review it under **Admin** or with `python manage_users.py audit`.
 - **Exposing It Beyond Your Machine:** Passwords travel with each sign-in, so serve the app over **HTTPS** (a reverse proxy such as Caddy or nginx) whenever it is reachable from other machines, and set `STRATAFORGE_SECURE_COOKIES=1`.
 - **Reproducibility Bundle:** For every run you can download a `.zip` holding `pipeline.py`, the exact data it reads, `requirements.txt` pinned to the library versions the platform used, `expected_results.json` and `SHA256SUMS`. Tabular files are included byte-for-byte. For `.docx`, `.pdf` and `.py` sources the script reads the table StrataForge extracted, so it is included as `extracted_table.csv` (with the original document alongside), and the script runs with no manual steps. The bundle is built from data still in memory, so download it before purging or signing out.
 - **Forecast Intervals:** All 95% forecast intervals are genuine prediction intervals. ARIMA and SARIMA use statsmodels' analytic intervals; Holt-Winters simulates 1,000 future paths from the fitted model; Lag-Feature ML refits from up to 8 past forecast origins and sizes each step's interval from the errors actually observed at that step (Student-t multiplier). The method used is shown with every forecast.

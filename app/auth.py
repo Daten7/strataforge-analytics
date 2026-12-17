@@ -1,8 +1,10 @@
 """Accounts, sign-in sessions, login throttling and the audit log.
 
-Design (modelled on how comparable self-hosted platforms handle it, see README):
-  * No public sign-up. An administrator creates every account, like MLflow's
-    admin-managed users or Label Studio's invite-only mode.
+Design:
+  * Anyone can create their own account and use it at once (no approval step).
+    Administrators can also create accounts, and can disable or delete any account.
+    Sign-ups are rate-limited per client address so one machine cannot mass-create
+    accounts, and can be switched off with STRATAFORGE_ALLOW_SIGNUP=0.
   * No default password is ever shipped. The first administrator comes from
     STRATAFORGE_ADMIN_USERNAME / STRATAFORGE_ADMIN_PASSWORD, or a random one-time
     password is generated, printed once, and must be changed at first sign-in.
@@ -23,6 +25,15 @@ Settings (environment variables):
                                      no account exists yet)
   STRATAFORGE_SESSION_TTL_MINUTES    idle minutes before a sign-in expires (default 120)
   STRATAFORGE_SESSION_MAX_HOURS      absolute sign-in lifetime in hours (default 12)
+  STRATAFORGE_ALLOW_SIGNUP           "0" to turn off self sign-up (default on)
+  STRATAFORGE_SIGNUPS_PER_HOUR       accounts one address may create per hour (default 5)
+  STRATAFORGE_MAX_SIGNINS_PER_USER   simultaneous sign-ins per account; the oldest is
+                                     ended beyond this (default 5)
+  STRATAFORGE_RUNS_PER_MINUTE        model runs per account per minute (default 20)
+  STRATAFORGE_UPLOADS_PER_MINUTE     uploads / sample loads / re-parses per account
+                                     per minute (default 20)
+  STRATAFORGE_CONCURRENT_RUNS_PER_USER  model runs one account may have in progress
+                                     at once (default 2)
 """
 
 from __future__ import annotations
@@ -121,6 +132,19 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(actual, expected)
 
 
+# Frequently used passwords that pass the length rule (NIST SP 800-63B recommends
+# refusing commonly used and expected passwords)
+COMMON_PASSWORDS = {
+    "password1234", "password12345", "password123456", "passwordpassword", "password1234!",
+    "qwertyuiop12", "qwertyuiop123", "qwerty123456", "1qaz2wsx3edc", "1q2w3e4r5t6y",
+    "iloveyou1234", "welcome12345", "letmein12345", "administrator", "admin1234567",
+    "changeme1234", "abcdefghijkl", "abcdef123456", "abc123456789", "strataforge1",
+    "strataforge123", "strataforge2026", "trustno11234", "football1234", "baseball1234",
+    "monkey123456", "dragon123456", "sunshine1234", "princess1234", "superman1234",
+}
+_KEYBOARD_RUNS = ("qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890", "0987654321", "abcdefghij")
+
+
 def check_password_policy(password: str, username: str = "") -> None:
     if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH:
         raise AuthError(f"Passwords must be at least {MIN_PASSWORD_LENGTH} characters long.")
@@ -130,6 +154,11 @@ def check_password_policy(password: str, username: str = "") -> None:
         raise AuthError("The password must not be the same as the username.")
     if len(set(password)) < 4:
         raise AuthError("The password is too repetitive; use a longer passphrase.")
+    lowered = password.lower()
+    if password.isdigit():
+        raise AuthError("A password made only of digits is easy to guess; use a passphrase of a few words.")
+    if lowered in COMMON_PASSWORDS or any(lowered.startswith(run) for run in _KEYBOARD_RUNS):
+        raise AuthError("That password is too common and easy to guess; choose another.")
 
 
 def normalize_username(username: Any) -> str:
@@ -204,6 +233,81 @@ class LoginThrottle:
             self._by_user.pop(username, None)
 
 
+class SignupLimiter:
+    """Caps how many accounts one client address can create per hour."""
+
+    def __init__(self, per_hour: Optional[int] = None, max_keys: int = 10_000) -> None:
+        self.per_hour = per_hour or _env_int("STRATAFORGE_SIGNUPS_PER_HOUR", 5)
+        self._by_addr: "OrderedDict[str, Deque[float]]" = OrderedDict()
+        self._max_keys = max_keys
+        self._lock = threading.Lock()
+
+    def retry_after(self, address: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            q = self._by_addr.get(address)
+            if not q:
+                return 0
+            while q and q[0] < now - 3600:
+                q.popleft()
+            if len(q) < self.per_hour:
+                return 0
+            return int(q[0] + 3600 - now + 0.999)
+
+    def record(self, address: str) -> None:
+        with self._lock:
+            q = self._by_addr.setdefault(address, deque())
+            q.append(time.monotonic())
+            self._by_addr.move_to_end(address)
+            while len(self._by_addr) > self._max_keys:
+                self._by_addr.popitem(last=False)
+
+
+class RateLimiter:
+    """Sliding-window limit of actions per key (an account) per minute, plus a cap
+    on how many of those actions may be in progress at once."""
+
+    def __init__(self, per_minute: int, max_concurrent: Optional[int] = None, max_keys: int = 10_000) -> None:
+        self.per_minute = per_minute
+        self.max_concurrent = max_concurrent
+        self._hits: "OrderedDict[str, Deque[float]]" = OrderedDict()
+        self._active: Dict[str, int] = {}
+        self._max_keys = max_keys
+        self._lock = threading.Lock()
+
+    def acquire(self, key: str) -> int:
+        """Start an action. Returns 0 if allowed (call release() when done), else seconds to wait."""
+        now = time.monotonic()
+        with self._lock:
+            q = self._hits.setdefault(key, deque())
+            self._hits.move_to_end(key)
+            while q and q[0] < now - 60:
+                q.popleft()
+            if len(q) >= self.per_minute:
+                return int(q[0] + 60 - now + 0.999) or 1
+            if self.max_concurrent is not None and self._active.get(key, 0) >= self.max_concurrent:
+                return 5
+            q.append(now)
+            self._active[key] = self._active.get(key, 0) + 1
+            while len(self._hits) > self._max_keys:
+                old, _ = self._hits.popitem(last=False)
+                if not self._active.get(old):
+                    self._active.pop(old, None)
+            return 0
+
+    def release(self, key: str) -> None:
+        with self._lock:
+            n = self._active.get(key, 0) - 1
+            if n > 0:
+                self._active[key] = n
+            else:
+                self._active.pop(key, None)
+
+
+def signup_enabled() -> bool:
+    return os.environ.get("STRATAFORGE_ALLOW_SIGNUP", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
 # ---------------------------------------------------------------------------
 # Accounts, sessions and audit log
 # ---------------------------------------------------------------------------
@@ -228,7 +332,14 @@ class AuthManager:
         self.idle_seconds = idle_seconds or _env_int("STRATAFORGE_SESSION_TTL_MINUTES", 120) * 60
         self.max_age_seconds = max_age_seconds or _env_int("STRATAFORGE_SESSION_MAX_HOURS", 12) * 3600
         self.throttle = LoginThrottle()
+        self.signups = SignupLimiter()
+        self.max_signins_per_user = _env_int("STRATAFORGE_MAX_SIGNINS_PER_USER", 5)
+        self.run_limiter = RateLimiter(
+            _env_int("STRATAFORGE_RUNS_PER_MINUTE", 20), _env_int("STRATAFORGE_CONCURRENT_RUNS_PER_USER", 2)
+        )
+        self.upload_limiter = RateLimiter(_env_int("STRATAFORGE_UPLOADS_PER_MINUTE", 20))
         self._sessions: Dict[str, _SignIn] = {}
+        self._ended_workspaces: List[str] = []
         self._lock = threading.RLock()
         self._db_ready = False
         self._dummy_hash: Optional[str] = None
@@ -439,9 +550,23 @@ class AuthManager:
         token = secrets.token_urlsafe(32)
         now = time.monotonic()
         with self._lock:
-            self._expire()
+            self._ended_workspaces.extend(self._expire())
+            # Cap simultaneous sign-ins per account (oldest ends first), so one account
+            # cannot hold an unbounded number of sessions and workspaces
+            mine = sorted(
+                (t for t, s in self._sessions.items() if s.username == user["username"]),
+                key=lambda t: self._sessions[t].created,
+            )
+            while len(mine) >= self.max_signins_per_user:
+                self._ended_workspaces.append(self._sessions.pop(mine.pop(0)).workspace_id)
             self._sessions[token] = _SignIn(user["username"], secrets.token_urlsafe(32), user["auth_epoch"], now, now)
         return token
+
+    def take_ended_workspaces(self) -> List[str]:
+        """Workspaces of sign-ins ended as a side effect (cap or expiry); their data should be erased."""
+        with self._lock:
+            ended, self._ended_workspaces = self._ended_workspaces, []
+        return ended
 
     def rotate_session(self, token: str) -> Optional[str]:
         """Issue a new token for the same sign-in (keeps the workspace)."""
@@ -482,7 +607,8 @@ class AuthManager:
         an account (here or with manage_users.py) takes effect immediately.
         """
         with self._lock:
-            expired = self._expire()
+            expired = self._expire() + self._ended_workspaces
+            self._ended_workspaces = []
             entry = self._sessions.get(token) if token and _TOKEN_RE.match(token) else None
         if entry is None:
             return None, None, expired

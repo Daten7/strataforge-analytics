@@ -22,7 +22,7 @@
 
       <form id="login-form" class="auth-form" autocomplete="on" novalidate>
         <h1 class="auth-title">Sign in</h1>
-        <p class="auth-lead">Accounts are created by your administrator. There is no public sign-up.</p>
+        <p class="auth-lead">Sign in to upload data and run models.</p>
         <div class="field-group">
           <label class="field-label" for="login-username">Username</label>
           <input class="text-input" id="login-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
@@ -33,7 +33,30 @@
         </div>
         <div class="auth-error" id="login-error" role="alert" hidden></div>
         <button class="btn btn-primary btn-block" id="btn-login" type="submit">Sign in</button>
+        <p class="auth-foot" id="signup-prompt">New here? <button class="link-btn" id="btn-show-register" type="button">Create an account</button></p>
         <p class="auth-foot">Forgot your password? Ask an administrator to reset it.</p>
+      </form>
+
+      <form id="register-form" class="auth-form" autocomplete="on" novalidate hidden>
+        <h1 class="auth-title">Create an account</h1>
+        <p class="auth-lead">You can start using StrataForge as soon as your account is created.</p>
+        <div class="field-group">
+          <label class="field-label" for="reg-username">Username</label>
+          <input class="text-input" id="reg-username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+          <span class="field-hint">3–32 characters: lowercase letters, digits, '.', '_' or '-'.</span>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="reg-password">Password</label>
+          <input class="text-input" id="reg-password" type="password" autocomplete="new-password" minlength="12" required />
+          <span class="field-hint">At least 12 characters. A few unrelated words make a strong, memorable passphrase.</span>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="reg-confirm">Confirm password</label>
+          <input class="text-input" id="reg-confirm" type="password" autocomplete="new-password" required />
+        </div>
+        <div class="auth-error" id="register-error" role="alert" hidden></div>
+        <button class="btn btn-primary btn-block" id="btn-register" type="submit">Create account</button>
+        <p class="auth-foot">Already have an account? <button class="link-btn" id="btn-show-login" type="button">Sign in</button></p>
       </form>
 
       <form id="password-form" class="auth-form" autocomplete="off" novalidate hidden>
@@ -323,7 +346,8 @@
       <div class="section-intro">
         <h1 id="admin-heading" class="page-title">Users &amp; Audit Log</h1>
         <p class="page-lead">
-          Only administrators can create accounts. New accounts and reset passwords get a one-time password the person must replace at first sign-in.
+          Anyone can create their own account. Administrators can also create accounts here, reset passwords, change roles, and disable or delete any account.
+          Accounts created or reset here get a one-time password the person must replace at first sign-in.
           Every sign-in, upload, model run and account change is recorded below (file contents are never logged).
         </p>
       </div>

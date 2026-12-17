@@ -137,10 +137,10 @@ GOVERNANCE_CONTENT: Dict[str, Any] = {
                 {
                     "heading": "Access Control & Accountability",
                     "body": (
-                        "Only people with an account created by an administrator can use the platform. To deter and "
+                        "Only signed-in account holders can use the platform; anyone may create an account. To deter and "
                         "investigate misuse, an audit log records sign-ins, uploads (file name and size, never contents), "
                         "model runs and account changes with the account, time and network address. Administrators can "
-                        "disable an account at once."
+                        "disable or delete any account at once."
                     ),
                 },
                 {
