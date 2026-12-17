@@ -104,6 +104,7 @@ def _ingest_bytes(
         "extension": parsed["extension"],
         "format_label": parsed["format_label"],
         "encoding": parsed["encoding"],
+        "read_options": parsed["read_options"],
         "modality": parsed["modality"],
         "available_sheets": parsed["available_sheets"],
         "selected_sheet": parsed["selected_sheet"],
@@ -223,6 +224,11 @@ def api_run_model(req: RunModelRequest) -> Dict[str, Any]:
             model_id=req.model_id,
             config=req.config,
             params=req.params,
+            source={
+                "extension": ds["extension"],
+                "selected_sheet": ds["selected_sheet"],
+                "read_options": ds.get("read_options", {}),
+            },
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))

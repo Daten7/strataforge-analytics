@@ -268,6 +268,34 @@ def _parse_python_pandas_ast(text: str) -> Tuple[Optional[pd.DataFrame], Dict[st
     return extracted_df, info, errors, warnings
 
 
+def _read_delimited(text: str, sep: str) -> Tuple[pd.DataFrame, bool]:
+    """Read delimited text, detecting European decimal commas (e.g. '1,5;2,1').
+
+    Returns (dataframe, used_decimal_comma). Decimal commas are only possible when
+    the field separator is not a comma; the comma reading is kept only if it turns
+    more columns numeric than the default reading does.
+    """
+    df = pd.read_csv(io.StringIO(text), sep=sep)
+    if sep == ",":
+        return df, False
+    n_numeric = sum(pd.api.types.is_numeric_dtype(df[c]) for c in df.columns)
+    if n_numeric == len(df.columns) or not any(df[c].astype(str).str.contains(r"\d,\d", regex=True).any() for c in df.columns if df[c].dtype == object):
+        return df, False
+    try:
+        alt = pd.read_csv(io.StringIO(text), sep=sep, decimal=",", thousands=".")
+    except Exception:
+        return df, False
+    alt_numeric = sum(pd.api.types.is_numeric_dtype(alt[c]) for c in alt.columns)
+    if alt.shape != df.shape or alt_numeric <= n_numeric:
+        return df, False
+    # Columns that were already numeric (e.g. '1.5' in a mixed file) must read the same
+    # either way; otherwise the '.' thousands rule would silently turn 1.5 into 15.
+    for c in df.columns:
+        if pd.api.types.is_numeric_dtype(df[c]) and not df[c].equals(alt[c]):
+            return df, False
+    return alt, True
+
+
 def parse_uploaded_file(
     filename: str,
     raw: bytes,
@@ -284,6 +312,8 @@ def parse_uploaded_file(
         "format_label": SUPPORTED_EXTENSIONS.get(ext, "Unknown Format"),
         "modality": "unknown",
         "encoding": None,
+        # How the table was read, so generated Python scripts can reload it identically
+        "read_options": {},
         "available_sheets": [],
         "selected_sheet": sheet_name,
         "docx_has_tables": False,
@@ -346,7 +376,10 @@ def parse_uploaded_file(
                     sep = dialect.delimiter
                 except Exception:
                     sep = ","
-            df = pd.read_csv(io.StringIO(text), sep=sep)
+            df, decimal_comma = _read_delimited(text, sep)
+            result["read_options"] = {"encoding": enc, "sep": sep, "decimal_comma": decimal_comma}
+            if decimal_comma:
+                result["warnings"].append("Detected decimal commas (e.g. '1,5'); numeric values were read in European format.")
             result["modality"] = "tabular"
 
         elif ext in (".xlsx", ".xlsm", ".xls"):
@@ -361,6 +394,7 @@ def parse_uploaded_file(
         elif ext in (".json", ".jsonl", ".ndjson"):
             enc, conf = _detect_encoding(raw)
             result["encoding"] = f"{enc} ({int(conf * 100)}% confidence)"
+            result["read_options"] = {"encoding": enc}
             text = raw.decode(enc, errors="replace").strip()
             if ext in (".jsonl", ".ndjson"):
                 rows = [json.loads(line) for line in text.splitlines() if line.strip()]
@@ -484,6 +518,7 @@ def parse_uploaded_file(
         elif ext in (".txt", ".md"):
             enc, conf = _detect_encoding(raw)
             result["encoding"] = f"{enc} ({int(conf * 100)}% confidence)"
+            result["read_options"] = {"encoding": enc}
             text = raw.decode(enc, errors="replace").strip()
             if not text:
                 raise ValueError("Text file is empty.")
@@ -495,9 +530,10 @@ def parse_uploaded_file(
                     counts = [ln.count(delim) for ln in lines[:10]]
                     if counts[0] >= 1 and len(set(counts)) == 1:
                         try:
-                            cand = pd.read_csv(io.StringIO(text), sep=delim)
+                            cand, cand_dc = _read_delimited(text, delim)
                             if len(cand.columns) >= 2 and len(cand) >= 3:
                                 df = cand
+                                result["read_options"] = {"encoding": enc, "sep": delim, "decimal_comma": cand_dc}
                                 result["modality"] = "tabular"
                                 parsed_as_table = True
                                 result["warnings"].append(
@@ -804,13 +840,131 @@ def profile_and_audit_dataframe(df: pd.DataFrame, base_modality: str = "tabular"
     }
 
 
+SINGLE_COLUMN_CONFIG_KEYS = {
+    "target_col": "target",
+    "date_col": "date",
+    "text_col": "text",
+    "group_col": "grouping",
+    "cat_col_1": "first categorical",
+    "cat_col_2": "second categorical",
+    "duration_col": "duration",
+    "event_col": "event",
+}
+
+# Categories whose engines silently keep only numeric columns from `feature_cols`
+NUMERIC_FEATURE_CATEGORIES = {"clustering", "dimensionality_reduction", "anomaly_detection"}
+
+
+def _nunique(df: pd.DataFrame, col: str) -> int:
+    return int(df[col].dropna().nunique())
+
+
+def resolve_default_config(
+    df: pd.DataFrame,
+    profile: Dict[str, Any],
+    model_id: str,
+    config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Fill in the columns a model needs but the user did not choose.
+
+    This is the single source of truth for default column selection: the eligibility
+    scan, the per-model validator and the execution engine all call it, so a model is
+    only reported as "ready" if the exact configuration that will be executed passes.
+    """
+    cfg = dict(config or {})
+    if model_id not in MODELS_BY_ID:
+        return cfg
+    contract = MODELS_BY_ID[model_id]["contract"]
+
+    if contract.get("requires_target") and not cfg.get("target_col"):
+        ttype = contract.get("target_type")
+        cands: List[str] = []
+        if ttype == "numeric":
+            cands = [c for c in profile["numeric_cols"] if c not in profile["constant_cols"] and c not in profile["id_like_cols"]]
+        elif ttype == "non_negative_numeric":
+            cands = [c for c in profile["non_negative_numeric_cols"] if c not in profile["constant_cols"] and c not in profile["id_like_cols"]]
+        elif ttype == "categorical":
+            cands = [
+                c for c in profile["categorical_cols"]
+                if c not in profile["id_like_cols"] and 2 <= _nunique(df, c) <= 25
+            ]
+        if cands:
+            cfg["target_col"] = cands[-1]
+
+    if contract.get("requires_datetime_col") and not cfg.get("date_col") and profile["datetime_cols"]:
+        cfg["date_col"] = profile["datetime_cols"][0]
+
+    if contract.get("requires_text_col") and not cfg.get("text_col") and profile["text_cols"]:
+        cfg["text_col"] = profile["text_cols"][0]
+
+    if contract.get("requires_group_col") and not cfg.get("group_col"):
+        cands = [
+            c for c in profile["categorical_cols"]
+            if c not in profile["id_like_cols"] and c != cfg.get("target_col")
+        ]
+        if model_id == "ttest_mannwhitney":
+            cands = [c for c in cands if _nunique(df, c) == 2]
+        else:
+            cands = [c for c in cands if 2 <= _nunique(df, c) <= 20]
+        if cands:
+            cfg["group_col"] = cands[0]
+
+    if contract.get("requires_two_categoricals"):
+        valid_cats = [
+            c for c in profile["categorical_cols"]
+            if c not in profile["id_like_cols"] and 2 <= _nunique(df, c) <= 30
+        ]
+        if not cfg.get("cat_col_1") and valid_cats:
+            cfg["cat_col_1"] = valid_cats[0]
+        if not cfg.get("cat_col_2"):
+            others = [c for c in valid_cats if c != cfg.get("cat_col_1")]
+            if others:
+                cfg["cat_col_2"] = others[0]
+
+    if contract.get("requires_survival_cols"):
+        pos_dur = [c for c in profile["non_negative_numeric_cols"] if c not in profile["binary_cols"] and c not in profile["constant_cols"]]
+        events = [c for c in profile["binary_cols"] if c not in profile["constant_cols"]]
+        if not cfg.get("duration_col") and pos_dur:
+            cfg["duration_col"] = pos_dur[0]
+        if not cfg.get("event_col") and events:
+            cfg["event_col"] = events[0]
+
+    return cfg
+
+
+def _check_config_columns(df: pd.DataFrame, cfg: Dict[str, Any]) -> List[str]:
+    """Every column named in the configuration must exist in the dataset."""
+    problems: List[str] = []
+    for key, label in SINGLE_COLUMN_CONFIG_KEYS.items():
+        val = cfg.get(key)
+        if val is None or val == "":
+            continue
+        if not isinstance(val, str):
+            problems.append(f"The {label} column must be given as a single column name.")
+        elif val not in df.columns:
+            problems.append(f"Selected {label} column '{val}' does not exist in this dataset.")
+    feats = cfg.get("feature_cols")
+    if feats:
+        if not isinstance(feats, list) or not all(isinstance(f, str) for f in feats):
+            problems.append("Predictor features must be given as a list of column names.")
+        else:
+            missing = [f for f in feats if f not in df.columns]
+            if missing:
+                problems.append(f"Selected feature column(s) do not exist in this dataset: {', '.join(missing[:5])}.")
+    return problems
+
+
 def validate_model_compatibility(
     df: pd.DataFrame,
     profile: Dict[str, Any],
     model_id: str,
     config: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Layer 4: Validate whether dataset (+ optional column config) satisfies a specific model's Data Contract."""
+    """Layer 4: Validate whether dataset (+ optional column config) satisfies a specific model's Data Contract.
+
+    Missing column choices are filled with the same defaults the engine will use, so
+    "compatible" means the run will actually go through with that configuration.
+    """
     if model_id not in MODELS_BY_ID:
         return {
             "model_id": model_id,
@@ -825,12 +979,31 @@ def validate_model_compatibility(
 
     model = MODELS_BY_ID[model_id]
     contract = model["contract"]
-    cfg = config or {}
+    cfg = resolve_default_config(df, profile, model_id, config)
 
     checks: List[Dict[str, Any]] = []
     reasons: List[str] = []
     warnings: List[str] = []
     leakage_alerts: List[str] = []
+
+    # 0. Every column named in the configuration must exist. Later checks index df by
+    #    these names, so stop here if any are wrong.
+    col_problems = _check_config_columns(df, cfg)
+    if col_problems:
+        for msg in col_problems:
+            checks.append({"rule": "Column Selection", "status": "fail", "detail": msg})
+        return {
+            "model_id": model_id,
+            "model_name": model["name"],
+            "category": model["category"],
+            "compatible": False,
+            "status": "incompatible",
+            "reasons": col_problems,
+            "warnings": [],
+            "checks": checks,
+            "leakage_alerts": [],
+            "resolved_config": cfg,
+        }
 
     n_rows = profile["n_rows"]
     modalities = set(profile["detected_modalities"])
@@ -866,6 +1039,27 @@ def validate_model_compatibility(
         else:
             checks.append({"rule": "Numeric Features", "status": "pass", "detail": f"{len(usable_numeric)} usable numeric column(s) available."})
 
+    # 3b. Models that only use numeric predictors must still have some once the
+    #     user's feature selection (and the target, for OLS) are applied.
+    numeric_only = model["category"] in NUMERIC_FEATURE_CATEGORIES or model_id == "ols_econometrics"
+    # (skipped when the dataset-wide numeric check above already failed, to avoid a duplicate reason)
+    if numeric_only and len(usable_numeric) >= min_num:
+        tcol_cfg = cfg.get("target_col")
+        if cfg.get("feature_cols"):
+            selected_numeric = [c for c in cfg["feature_cols"] if c in profile["numeric_cols"] and c != tcol_cfg]
+        else:
+            selected_numeric = [c for c in usable_numeric if c != tcol_cfg]
+            if not selected_numeric:
+                selected_numeric = [c for c in profile["numeric_cols"] if c != tcol_cfg]
+        needed = max(1, min_num if model_id != "ols_econometrics" else 1)
+        if len(selected_numeric) < needed:
+            msg = (
+                f"This model uses numeric predictor columns only and needs at least {needed}; "
+                f"the current selection leaves {len(selected_numeric)}."
+            )
+            checks.append({"rule": "Numeric Predictors", "status": "fail", "detail": msg})
+            reasons.append(msg)
+
     # 4. Datetime column requirement (Time Series)
     if contract.get("requires_datetime_col"):
         date_col = cfg.get("date_col")
@@ -896,38 +1090,58 @@ def validate_model_compatibility(
 
     # 6. Group column requirement (T-Test / ANOVA)
     if contract.get("requires_group_col"):
-        group_candidates = [
-            c for c in profile["categorical_cols"]
-            if c not in profile["id_like_cols"] and 2 <= int(df[c].dropna().nunique()) <= 20
-        ]
-        if model_id == "ttest_mannwhitney":
-            two_group = [c for c in group_candidates if int(df[c].dropna().nunique()) == 2]
-            if not two_group:
-                msg = "Two-group T-Test / Mann-Whitney U requires a categorical grouping column with exactly 2 unique groups (try One-Way ANOVA for 3+ groups)."
-                checks.append({"rule": "Grouping Column", "status": "fail", "detail": msg})
-                reasons.append(msg)
-            else:
-                checks.append({"rule": "Grouping Column", "status": "pass", "detail": f"Binary grouping column(s) available: {', '.join(two_group[:3])}."})
+        gcol = cfg.get("group_col")
+        tcol_cfg = cfg.get("target_col")
+        two_groups = model_id == "ttest_mannwhitney"
+        if not gcol:
+            msg = (
+                "Two-group T-Test / Mann-Whitney U requires a categorical grouping column with exactly 2 unique groups, "
+                "separate from the numeric outcome column (try One-Way ANOVA for 3+ groups)."
+                if two_groups
+                else "ANOVA / Kruskal-Wallis requires a categorical grouping column with 2 to 20 unique groups, separate from the numeric outcome column."
+            )
+            checks.append({"rule": "Grouping Column", "status": "fail", "detail": msg})
+            reasons.append(msg)
+        elif gcol == tcol_cfg:
+            msg = f"The grouping column and the outcome column are both '{gcol}'; choose two different columns."
+            checks.append({"rule": "Grouping Column", "status": "fail", "detail": msg})
+            reasons.append(msg)
         else:
-            if not group_candidates:
-                msg = "ANOVA / Kruskal-Wallis requires a categorical grouping column with 2 to 20 unique groups."
+            n_groups = _nunique(df, gcol)
+            if two_groups and n_groups != 2:
+                msg = f"Grouping column '{gcol}' has {n_groups} groups; the two-group T-Test needs exactly 2 (try One-Way ANOVA)."
+                checks.append({"rule": "Grouping Column", "status": "fail", "detail": msg})
+                reasons.append(msg)
+            elif not two_groups and not 2 <= n_groups <= 20:
+                msg = f"Grouping column '{gcol}' has {n_groups} groups; ANOVA needs 2 to 20."
                 checks.append({"rule": "Grouping Column", "status": "fail", "detail": msg})
                 reasons.append(msg)
             else:
-                checks.append({"rule": "Grouping Column", "status": "pass", "detail": f"Grouping column(s) available: {', '.join(group_candidates[:3])}."})
+                checks.append({"rule": "Grouping Column", "status": "pass", "detail": f"Grouping column '{gcol}' has {n_groups} groups."})
 
     # 7. Two categorical columns requirement (Chi-Square)
     if contract.get("requires_two_categoricals"):
-        valid_cats = [
-            c for c in profile["categorical_cols"]
-            if c not in profile["id_like_cols"] and 2 <= int(df[c].dropna().nunique()) <= 30
-        ]
-        if len(valid_cats) < 2:
+        c1, c2 = cfg.get("cat_col_1"), cfg.get("cat_col_2")
+        if not c1 or not c2:
+            valid_cats = [
+                c for c in profile["categorical_cols"]
+                if c not in profile["id_like_cols"] and 2 <= _nunique(df, c) <= 30
+            ]
             msg = f"Chi-Square requires at least 2 categorical columns (2–30 categories each); found {len(valid_cats)}."
             checks.append({"rule": "Categorical Pair", "status": "fail", "detail": msg})
             reasons.append(msg)
+        elif c1 == c2:
+            msg = f"Chi-Square needs two different categorical columns; both are '{c1}'."
+            checks.append({"rule": "Categorical Pair", "status": "fail", "detail": msg})
+            reasons.append(msg)
         else:
-            checks.append({"rule": "Categorical Pair", "status": "pass", "detail": f"{len(valid_cats)} categorical columns eligible."})
+            bad = [c for c in (c1, c2) if not 2 <= _nunique(df, c) <= 30]
+            if bad:
+                msg = f"Chi-Square columns need 2–30 categories each; '{bad[0]}' has {_nunique(df, bad[0])}."
+                checks.append({"rule": "Categorical Pair", "status": "fail", "detail": msg})
+                reasons.append(msg)
+            else:
+                checks.append({"rule": "Categorical Pair", "status": "pass", "detail": f"Testing association between '{c1}' and '{c2}'."})
 
     # 8. Transaction format (Association Rules)
     if contract.get("requires_transaction_format"):
@@ -945,14 +1159,21 @@ def validate_model_compatibility(
 
     # 9. Survival columns (Duration + Event)
     if contract.get("requires_survival_cols"):
-        pos_dur = [c for c in profile["non_negative_numeric_cols"] if c not in profile["binary_cols"] and c not in profile["constant_cols"]]
-        events = [c for c in profile["binary_cols"] if c not in profile["constant_cols"]]
-        if not pos_dur or not events:
-            msg = "Survival models require at least one non-negative numeric duration column AND one binary (0/1) event indicator column."
-            checks.append({"rule": "Survival Duration & Event", "status": "fail", "detail": msg})
-            reasons.append(msg)
+        dur, evt = cfg.get("duration_col"), cfg.get("event_col")
+        fail_msg = None
+        if not dur or not evt:
+            fail_msg = "Survival models require at least one non-negative numeric duration column AND one binary (0/1) event indicator column."
+        elif dur == evt:
+            fail_msg = f"The duration and event columns are both '{dur}'; choose two different columns."
+        elif not pd.api.types.is_numeric_dtype(df[dur]) or float(df[dur].dropna().min()) < 0:
+            fail_msg = f"Duration column '{dur}' must be numeric with no negative values."
+        elif not set(df[evt].dropna().unique().tolist()).issubset({0, 1, True, False}):
+            fail_msg = f"Event column '{evt}' must contain only 0/1 (or True/False) values."
+        if fail_msg:
+            checks.append({"rule": "Survival Duration & Event", "status": "fail", "detail": fail_msg})
+            reasons.append(fail_msg)
         else:
-            checks.append({"rule": "Survival Duration & Event", "status": "pass", "detail": "Positive duration and binary event columns detected."})
+            checks.append({"rule": "Survival Duration & Event", "status": "pass", "detail": f"Duration '{dur}' and event '{evt}' are valid."})
 
     # 10. Target column checks
     if contract.get("requires_target"):
@@ -1036,7 +1257,8 @@ def validate_model_compatibility(
         # Ensure at least 1 feature remains besides target (for tabular supervised models)
         if contract.get("min_total_features", 0) > 0 and not contract.get("requires_text_col"):
             target_col = cfg.get("target_col")
-            remaining = [c for c in usable_all if c != target_col]
+            pool = cfg.get("feature_cols") or [c for c in usable_all if c not in profile["datetime_cols"]]
+            remaining = [c for c in pool if c != target_col]
             if len(remaining) < contract["min_total_features"]:
                 msg = "Not enough predictor columns remain once the target column is excluded."
                 checks.append({"rule": "Predictor Availability", "status": "fail", "detail": msg})
@@ -1100,6 +1322,7 @@ def validate_model_compatibility(
         "warnings": warnings,
         "checks": checks,
         "leakage_alerts": leakage_alerts,
+        "resolved_config": cfg,
     }
 
 
