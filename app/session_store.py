@@ -1,7 +1,7 @@
-"""Per-browser, in-memory session storage for uploaded datasets and model runs.
+"""Per-sign-in, in-memory storage for uploaded datasets and model runs.
 
-Each browser gets its own session (identified by an HttpOnly cookie), so one person
-cannot see, download or purge another person's data. Storage stays in RAM only, but
+Each sign-in gets its own private workspace (see app/auth.py), so one person
+cannot see, download or purge another person's data. Signing out erases it. Storage stays in RAM only, but
 it is bounded: idle sessions expire, each session keeps a limited number of datasets
 and runs, and a global memory budget evicts the least recently used data first.
 
@@ -16,8 +16,6 @@ Limits can be tuned with environment variables:
 from __future__ import annotations
 
 import os
-import re
-import secrets
 import threading
 import time
 from collections import OrderedDict
@@ -26,8 +24,6 @@ from typing import Any, Dict, Optional
 
 import pandas as pd
 
-SESSION_COOKIE = "sf_session"
-_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{32,64}$")
 
 
 def _env_int(name: str, default: int) -> int:
@@ -36,14 +32,6 @@ def _env_int(name: str, default: int) -> int:
         return value if value > 0 else default
     except ValueError:
         return default
-
-
-def new_session_id() -> str:
-    return secrets.token_urlsafe(32)
-
-
-def is_valid_session_id(value: Optional[str]) -> bool:
-    return bool(value) and bool(_SESSION_ID_RE.match(value))
 
 
 def estimate_bytes(*objects: Any) -> int:

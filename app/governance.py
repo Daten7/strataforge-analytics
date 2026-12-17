@@ -63,7 +63,7 @@ GOVERNANCE_CONTENT: Dict[str, Any] = {
                     "heading": "Zero External Model Training on Your Data",
                     "body": (
                         "Uploaded datasets are never used to train external foundation models, never sold, and never "
-                        "shared with third parties. Processing is strictly isolated to your active analytical session."
+                        "shared with third parties. Processing is strictly isolated to your own signed-in session."
                     ),
                 },
                 {
@@ -78,7 +78,7 @@ GOVERNANCE_CONTENT: Dict[str, Any] = {
                     "heading": "Right to Immediate Erasure",
                     "body": (
                         "You may permanently delete any uploaded dataset and its derived session results immediately using "
-                        "the one-click 'Purge Session Data' control in the workspace."
+                        "the one-click 'Purge Data' control in the workspace. Signing out also erases them."
                     ),
                 },
             ],
@@ -132,6 +132,15 @@ GOVERNANCE_CONTENT: Dict[str, Any] = {
                     "body": (
                         "The platform enforces magic-byte file verification, blocks unsafe deserialization (.pkl/.exe), "
                         "and inspects Python/pandas scripts via static AST parsing without executing arbitrary code."
+                    ),
+                },
+                {
+                    "heading": "Access Control & Accountability",
+                    "body": (
+                        "Only people with an account created by an administrator can use the platform. To deter and "
+                        "investigate misuse, an audit log records sign-ins, uploads (file name and size, never contents), "
+                        "model runs and account changes with the account, time and network address. Administrators can "
+                        "disable an account at once."
                     ),
                 },
                 {

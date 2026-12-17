@@ -11,7 +11,58 @@
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/css/styles.css" />
 </head>
-<body>
+<body class="is-locked">
+  <!-- ==================== SIGN-IN & PASSWORD CHANGE ==================== -->
+  <div class="auth-screen" id="auth-screen">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-mark" aria-hidden="true">SF</span>
+        <span class="brand-name">StrataForge</span>
+      </div>
+
+      <form id="login-form" class="auth-form" autocomplete="on" novalidate>
+        <h1 class="auth-title">Sign in</h1>
+        <p class="auth-lead">Accounts are created by your administrator. There is no public sign-up.</p>
+        <div class="field-group">
+          <label class="field-label" for="login-username">Username</label>
+          <input class="text-input" id="login-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="login-password">Password</label>
+          <input class="text-input" id="login-password" name="password" type="password" autocomplete="current-password" required />
+        </div>
+        <div class="auth-error" id="login-error" role="alert" hidden></div>
+        <button class="btn btn-primary btn-block" id="btn-login" type="submit">Sign in</button>
+        <p class="auth-foot">Forgot your password? Ask an administrator to reset it.</p>
+      </form>
+
+      <form id="password-form" class="auth-form" autocomplete="off" novalidate hidden>
+        <h1 class="auth-title" id="password-form-title">Choose a new password</h1>
+        <p class="auth-lead" id="password-form-lead">Your password was set by an administrator or generated for you. Choose your own to continue.</p>
+        <input type="text" id="pw-username" name="username" autocomplete="username" hidden />
+        <div class="field-group">
+          <label class="field-label" for="pw-current">Current password</label>
+          <input class="text-input" id="pw-current" type="password" autocomplete="current-password" required />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="pw-new">New password</label>
+          <input class="text-input" id="pw-new" type="password" autocomplete="new-password" minlength="12" required />
+          <span class="field-hint">At least 12 characters. A few unrelated words make a strong, memorable passphrase.</span>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="pw-confirm">Confirm new password</label>
+          <input class="text-input" id="pw-confirm" type="password" autocomplete="new-password" required />
+        </div>
+        <div class="auth-error" id="password-error" role="alert" hidden></div>
+        <button class="btn btn-primary btn-block" id="btn-change-password" type="submit">Save new password</button>
+        <div class="auth-alt-actions">
+          <button class="link-btn" id="btn-password-cancel" type="button" hidden>Cancel</button>
+          <button class="link-btn" id="btn-password-signout" type="button">Sign out</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <header class="site-header" id="site-header">
     <div class="header-inner">
       <div class="brand-block">
@@ -29,11 +80,16 @@
         <button class="nav-tab" id="nav-catalog" data-nav="catalog" type="button">Model Taxonomy</button>
         <button class="nav-tab" id="nav-docs" data-nav="docs" type="button">Documentation</button>
         <button class="nav-tab" id="nav-legal" data-nav="legal" type="button">Terms &amp; Rights</button>
+        <button class="nav-tab" id="nav-admin" data-nav="admin" type="button" title="Users &amp; audit log" hidden>Admin</button>
       </nav>
 
       <div class="header-actions">
-        <button class="btn btn-ghost btn-sm" id="btn-open-guide" type="button">Quick Guide</button>
+        <button class="btn btn-ghost btn-sm" id="btn-open-guide" type="button" title="Open the quick guide">Guide</button>
         <button class="btn btn-outline-danger btn-sm" id="btn-purge-session" type="button" title="Immediately erase your uploaded data and results from server memory">Purge Data</button>
+        <div class="user-menu">
+          <button class="user-chip" id="btn-account" type="button" title="Signed in. Click to change your password." aria-label="Account: change password"><span id="user-chip"></span></button>
+          <button class="btn btn-secondary btn-sm" id="btn-logout" type="button" title="Sign out and erase your data from server memory">Sign Out</button>
+        </div>
       </div>
     </div>
   </header>
@@ -203,6 +259,7 @@
             <button class="btn btn-secondary btn-sm" data-download="json" type="button">Metrics (.json)</button>
             <button class="btn btn-secondary btn-sm" data-download="modelcard" type="button">Model Card (.md)</button>
             <button class="btn btn-secondary btn-sm" data-download="python" type="button">Python Code (.py)</button>
+            <button class="btn btn-secondary btn-sm" data-download="bundle" type="button" title="The Python script together with the exact data it reads, pinned library versions and expected results">Reproducibility Bundle (.zip)</button>
           </div>
         </div>
 
@@ -259,6 +316,62 @@
         </p>
       </div>
       <div id="legal-container"></div>
+    </section>
+
+    <!-- ==================== VIEW 5: USERS & AUDIT (administrators) ==================== -->
+    <section class="view-section" id="view-admin" aria-labelledby="admin-heading">
+      <div class="section-intro">
+        <h1 id="admin-heading" class="page-title">Users &amp; Audit Log</h1>
+        <p class="page-lead">
+          Only administrators can create accounts. New accounts and reset passwords get a one-time password the person must replace at first sign-in.
+          Every sign-in, upload, model run and account change is recorded below (file contents are never logged).
+        </p>
+      </div>
+
+      <section class="panel" aria-labelledby="admin-create-heading">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title" id="admin-create-heading">Create an Account</h2>
+            <p class="panel-desc">A one-time password is generated. Share it with the person over a private channel.</p>
+          </div>
+        </div>
+        <form class="admin-create-form" id="admin-create-form" novalidate>
+          <div class="field-group">
+            <label class="field-label" for="new-username">Username</label>
+            <input class="text-input" id="new-username" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="e.g. j.smith" required />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="new-role">Role</label>
+            <select class="select-input" id="new-role">
+              <option value="user">User</option>
+              <option value="admin">Administrator</option>
+            </select>
+          </div>
+          <button class="btn btn-primary" type="submit">Create Account</button>
+        </form>
+        <div class="admin-secret" id="admin-secret" role="status" hidden></div>
+      </section>
+
+      <section class="panel" aria-labelledby="admin-users-heading">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title" id="admin-users-heading">Accounts</h2>
+            <p class="panel-desc">Disabling, deleting or resetting an account signs it out at once and erases its in-memory data.</p>
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btn-admin-refresh" type="button">Refresh</button>
+        </div>
+        <div class="table-scroll"><table class="data-table" id="admin-users-table"></table></div>
+      </section>
+
+      <section class="panel" aria-labelledby="admin-audit-heading">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title" id="admin-audit-heading">Audit Log</h2>
+            <p class="panel-desc">Most recent 200 events. Also available with <code>python manage_users.py audit</code>.</p>
+          </div>
+        </div>
+        <div class="table-scroll admin-audit-scroll"><table class="data-table" id="admin-audit-table"></table></div>
+      </section>
     </section>
   </main>
 

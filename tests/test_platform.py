@@ -15,9 +15,27 @@ import pytest
 from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
 
-from app.main import app
+import os
 
-client = TestClient(app)
+# Use a throwaway accounts database for the test run (must be set before app import)
+os.environ.setdefault("STRATAFORGE_AUTH_DB", os.path.join(tempfile.mkdtemp(prefix="sf_auth_"), "auth.db"))
+
+from app.main import AUTH, app  # noqa: E402
+
+TEST_PASSWORD = "correct horse battery staple"
+
+
+def signed_in_client(username: str, role: str = "user") -> TestClient:
+    """A TestClient signed in as ``username`` (created on first use)."""
+    if AUTH.get_user(username) is None:
+        AUTH.create_user(username, TEST_PASSWORD, role=role)
+    c = TestClient(app)
+    r = c.post("/api/auth/login", json={"username": username, "password": TEST_PASSWORD})
+    assert r.status_code == 200, r.text
+    return c
+
+
+client = signed_in_client("tester", role="admin")
 
 
 def test_meta_catalog_and_governance():
@@ -435,11 +453,12 @@ def test_generated_script_runs_and_reproduces_metrics(tmp_path, sample_id, model
 
 import warnings
 
-from app.session_store import SESSION_COOKIE, SessionStore
+from app.auth import AUTH_COOKIE
+from app.session_store import SessionStore
 
 
-def test_sessions_are_isolated_between_browsers():
-    alice, bob = TestClient(app), TestClient(app)
+def test_sessions_are_isolated_between_users():
+    alice, bob = signed_in_client("alice"), signed_in_client("bob")
     ds = alice.post("/api/samples/housing_regression").json()["dataset_id"]
     run_id = alice.post("/api/run", json={"dataset_id": ds, "model_id": "linear_regression"}).json()["run_id"]
 
@@ -461,12 +480,12 @@ def test_sessions_are_isolated_between_browsers():
 
 def test_session_cookie_is_httponly_and_samesite():
     fresh = TestClient(app)
-    r = fresh.get("/api/health")
+    assert "set-cookie" not in fresh.get("/api/health").headers  # no cookie before signing in
+    AUTH.get_user("cookie-check") or AUTH.create_user("cookie-check", TEST_PASSWORD)
+    r = fresh.post("/api/auth/login", json={"username": "cookie-check", "password": TEST_PASSWORD})
     cookie = r.headers["set-cookie"]
-    assert cookie.startswith(f"{SESSION_COOKIE}=")
-    assert "httponly" in cookie.lower() and "samesite=lax" in cookie.lower()
-    # An existing valid session is kept, not reissued
-    assert "set-cookie" not in fresh.get("/api/health").headers
+    assert cookie.startswith(f"{AUTH_COOKIE}=")
+    assert "httponly" in cookie.lower() and "samesite=strict" in cookie.lower()
 
 
 def test_session_store_expiry_and_limits(monkeypatch):
@@ -588,3 +607,352 @@ def test_single_page_pdf_without_blank_lines_is_split_into_sentences():
     assert "Data leakage inflates the reported accuracy of many published studies." in texts
     r = client.post("/api/run", json={"dataset_id": up["dataset_id"], "model_id": "tfidf_analysis"})
     assert r.status_code == 200, r.text
+
+
+# ---------------------------------------------------------------------------
+# Reproducibility bundle (script + the exact data it reads)
+# ---------------------------------------------------------------------------
+
+import zipfile
+
+
+def _run_bundle(tmp_path, run_id: str, c: TestClient = None):
+    c = c or client
+    r = c.get(f"/api/runs/{run_id}/download/bundle")
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"] == "application/zip"
+    zf = zipfile.ZipFile(io.BytesIO(r.content))
+    names = zf.namelist()
+    # Every entry sits inside one folder, with no absolute or parent-relative paths
+    root = names[0].split("/")[0]
+    assert all(n.startswith(root + "/") and ".." not in n.split("/") and not n.startswith("/") for n in names)
+    zf.extractall(tmp_path)
+    folder = tmp_path / root
+    for name in ("pipeline.py", "requirements.txt", "README.md", "expected_results.json", "SHA256SUMS"):
+        assert (folder / name).exists(), name
+    # Checksums match the files
+    import hashlib
+
+    for line in (folder / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest, name
+    env = dict(os.environ, OMP_NUM_THREADS="1")
+    proc = subprocess.run(
+        [sys.executable, "-W", "ignore", "pipeline.py"], cwd=folder, capture_output=True, text=True, timeout=300, env=env
+    )
+    assert proc.returncode == 0, proc.stderr
+    return folder, proc.stdout
+
+
+def _assert_metrics_reproduced(stdout: str, metrics: dict) -> None:
+    compared = 0
+    for line in stdout.splitlines():
+        m = re.match(r"^(.+?): (-?[\d.]+)$", line.strip())
+        if m and isinstance(metrics.get(m.group(1)), (int, float)):
+            expected = float(metrics[m.group(1)])
+            assert abs(float(m.group(2)) - expected) <= 1e-3 * max(1.0, abs(expected)), line
+            compared += 1
+    assert compared >= 1, f"script reported none of the run's metrics:\n{stdout}"
+
+
+def test_bundle_for_word_table_runs_without_manual_steps(tmp_path):
+    doc = DocxDocument()
+    table = doc.add_table(rows=1, cols=4)
+    for cell, name in zip(table.rows[0].cells, ["site_code", "region", "area", "price"]):
+        cell.text = name
+    rng = np.random.default_rng(3)
+    for i in range(40):
+        area = int(rng.integers(50, 200))
+        row = table.add_row().cells
+        row[0].text = f"{i:05d}"
+        row[1].text = ["north", "south", "east"][i % 3]
+        row[2].text = str(area)
+        row[3].text = f"{area * 3.1 + rng.normal(0, 20):.2f}"
+    buf = io.BytesIO()
+    doc.save(buf)
+    up = client.post("/api/upload", files={"file": ("survey report.docx", buf.getvalue())}).json()
+    assert up["valid"] is True
+    run = client.post(
+        "/api/run", json={"dataset_id": up["dataset_id"], "model_id": "random_forest_regressor", "config": {"target": "price"}}
+    ).json()
+    folder, stdout = _run_bundle(tmp_path, run["run_id"])
+    assert (folder / "extracted_table.csv").exists()
+    assert (folder / "original_source" / "survey report.docx").exists()
+    _assert_metrics_reproduced(stdout, run["metrics"])
+
+    # The parsed-table download is the same table the models saw
+    t = client.get(f"/api/datasets/{up['dataset_id']}/table.csv")
+    assert t.status_code == 200
+    assert t.content == (folder / "extracted_table.csv").read_bytes()
+
+
+def test_bundle_for_pdf_text_and_pandas_script_sources(tmp_path):
+    lines = [
+        "Machine learning models need careful validation on held out data.",
+        "Data leakage inflates the reported accuracy of many studies.",
+        "Time series must be split chronologically to avoid peeking ahead.",
+        "Model cards document intended use and known limitations clearly.",
+        "Datasheets describe how a dataset was collected and labeled.",
+        "Feature scaling must be fitted on the training fold only.",
+    ]
+    up = client.post("/api/upload", files={"file": ("notes.pdf", _minimal_pdf(lines))}).json()
+    run = client.post("/api/run", json={"dataset_id": up["dataset_id"], "model_id": "tfidf_analysis"}).json()
+    _, stdout = _run_bundle(tmp_path / "pdf", run["run_id"])
+    assert stdout.strip()
+
+    ds = client.post("/api/samples/pandas_script_sample").json()["dataset_id"]
+    run = client.post("/api/run", json={"dataset_id": ds, "model_id": "ridge_regression"}).json()
+    _, stdout = _run_bundle(tmp_path / "py", run["run_id"])
+    _assert_metrics_reproduced(stdout, run["metrics"])
+
+
+def test_bundle_for_tabular_source_includes_file_and_pinned_versions(tmp_path):
+    df = pd.DataFrame({"a": np.arange(60) % 7, "b": np.arange(60) * 1.5, "y": np.arange(60) * 2.0 + (np.arange(60) % 5)})
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as w:
+        df.head(5).to_excel(w, sheet_name="Notes", index=False)
+        df.to_excel(w, sheet_name="Data", index=False)
+    up = client.post("/api/upload", files={"file": ("book.xlsx", buf.getvalue())}).json()
+    up = client.post(f"/api/datasets/{up['dataset_id']}/reparse?sheet_name=Data").json()
+    run = client.post("/api/run", json={"dataset_id": up["dataset_id"], "model_id": "linear_regression", "config": {"target": "y"}}).json()
+    folder, stdout = _run_bundle(tmp_path, run["run_id"])
+    assert (folder / "book.xlsx").read_bytes() == buf.getvalue()
+    reqs = (folder / "requirements.txt").read_text()
+    assert re.search(r"^scikit-learn==\S+$", reqs, re.M) and re.search(r"^openpyxl==\S+$", reqs, re.M)
+    _assert_metrics_reproduced(stdout, run["metrics"])
+
+
+def test_bundle_reports_clearly_when_dataset_was_erased():
+    c = signed_in_client("bundle-user")
+    ds = c.post("/api/samples/housing_regression").json()["dataset_id"]
+    run = c.post("/api/run", json={"dataset_id": ds, "model_id": "linear_regression"}).json()
+    from app.main import STORE
+
+    with STORE._lock:
+        sess = next(s for s in STORE._sessions.values() if ds in s.datasets)
+        STORE._drop(sess, ds)
+    r = c.get(f"/api/runs/{run['run_id']}/download/bundle")
+    assert r.status_code == 410 and "Upload the file again" in r.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Sign-in, accounts and audit log
+# ---------------------------------------------------------------------------
+
+from app.auth import AuthManager, verify_password
+
+
+def test_api_requires_sign_in():
+    anon = TestClient(app)
+    assert anon.get("/api/health").status_code == 200
+    assert anon.get("/").status_code == 200  # the sign-in page itself
+    for method, path in [
+        ("get", "/api/catalog"),
+        ("get", "/api/meta"),
+        ("post", "/api/samples/housing_regression"),
+        ("post", "/api/run"),
+        ("get", "/api/runs/abc/download/csv"),
+        ("get", "/api/admin/users"),
+        ("delete", "/api/session/purge"),
+    ]:
+        r = getattr(anon, method)(path)
+        assert r.status_code == 401, (path, r.status_code)
+    assert anon.get("/api/auth/me").json() == {"authenticated": False}
+    r = anon.post("/api/upload", files={"file": ("a.csv", b"a,b\n1,2\n")})
+    assert r.status_code == 401
+    # A made-up cookie is not a session
+    anon.cookies.set(AUTH_COOKIE, "A" * 43)
+    assert anon.get("/api/catalog").status_code == 401
+
+
+def test_first_start_creates_admin_without_a_default_password(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("STRATAFORGE_ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("STRATAFORGE_ADMIN_USERNAME", raising=False)
+    mgr = AuthManager(db_path=str(tmp_path / "a.db"))
+    assert mgr.ensure_initial_admin() == "admin"
+    printed = capsys.readouterr().err
+    password = re.search(r"One-time password: (\S+)", printed).group(1)
+    admin = mgr.get_user("admin")
+    assert admin["role"] == "admin" and admin["must_change_password"] is True
+    # Well-known defaults do not work; the generated one does
+    for guess in ("admin", "password", "password1234", "changeme"):
+        assert mgr.authenticate("admin", guess, "1.1.1.1")[0] is None
+    assert mgr.authenticate("admin", password, "1.1.1.2")[0] is not None
+    # Passwords are stored as salted scrypt hashes, never in plain text
+    with sqlite3.connect(tmp_path / "a.db") as conn:
+        stored = conn.execute("SELECT password_hash FROM users").fetchone()[0]
+    assert stored.startswith("scrypt$") and password not in stored and verify_password(password, stored)
+    # Accounts exist now: a second start creates nothing
+    assert mgr.ensure_initial_admin() is None
+
+
+def test_first_admin_from_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRATAFORGE_ADMIN_USERNAME", "Owner")
+    monkeypatch.setenv("STRATAFORGE_ADMIN_PASSWORD", "short")
+    from app.auth import AuthError
+
+    with pytest.raises(AuthError):
+        AuthManager(db_path=str(tmp_path / "weak.db")).ensure_initial_admin()
+    monkeypatch.setenv("STRATAFORGE_ADMIN_PASSWORD", "a perfectly long passphrase")
+    mgr = AuthManager(db_path=str(tmp_path / "ok.db"))
+    assert mgr.ensure_initial_admin() == "owner"
+    assert mgr.get_user("owner")["must_change_password"] is False
+
+
+def test_failed_sign_ins_are_generic_and_throttled():
+    AUTH.get_user("throttle-me") or AUTH.create_user("throttle-me", TEST_PASSWORD)
+    c = TestClient(app)
+    wrong = c.post("/api/auth/login", json={"username": "throttle-me", "password": "wrong password!"})
+    unknown = c.post("/api/auth/login", json={"username": "nobody-here", "password": "wrong password!"})
+    # Same answer whether or not the account exists
+    assert wrong.status_code == unknown.status_code == 401
+    assert wrong.json() == unknown.json() == {"detail": "Invalid username or password."}
+    for _ in range(4):
+        c.post("/api/auth/login", json={"username": "throttle-me", "password": "wrong password!"})
+    # Locked out for a while, even with the right password
+    r = c.post("/api/auth/login", json={"username": "throttle-me", "password": TEST_PASSWORD})
+    assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
+    # Throttling applies to names that do not exist too (no account enumeration)
+    for _ in range(5):
+        c.post("/api/auth/login", json={"username": "nobody-here", "password": "x"})
+    assert c.post("/api/auth/login", json={"username": "nobody-here", "password": "x"}).status_code == 429
+    AUTH.throttle.record_success("throttle-me")
+
+
+def test_new_account_must_choose_its_own_password():
+    admin = client  # signed in as an administrator
+    r = admin.post("/api/admin/users", json={"username": "New.Person", "role": "user"})
+    assert r.status_code == 200, r.text
+    temp = r.json()["temporary_password"]
+    assert r.json()["user"]["username"] == "new.person" and r.json()["user"]["must_change_password"]
+    # Duplicate and invalid names are refused
+    assert admin.post("/api/admin/users", json={"username": "new.person"}).status_code == 400
+    assert admin.post("/api/admin/users", json={"username": "x"}).status_code == 400
+
+    person = TestClient(app)
+    me = person.post("/api/auth/login", json={"username": "new.person", "password": temp}).json()
+    assert me["must_change_password"] is True
+    blocked = person.get("/api/catalog")
+    assert blocked.status_code == 403 and blocked.json()["code"] == "password_change_required"
+    bad = person.post("/api/auth/change-password", json={"current_password": temp, "new_password": "short"})
+    assert bad.status_code == 400
+    ok = person.post("/api/auth/change-password", json={"current_password": temp, "new_password": "my own passphrase 42"})
+    assert ok.status_code == 200 and ok.json()["must_change_password"] is False
+    assert person.get("/api/catalog").status_code == 200
+    # The temporary password no longer works
+    assert TestClient(app).post("/api/auth/login", json={"username": "new.person", "password": temp}).status_code == 401
+
+
+def test_only_administrators_manage_accounts_and_the_last_admin_is_protected():
+    user = signed_in_client("plain-user")
+    for method, path, body in [
+        ("get", "/api/admin/users", None),
+        ("post", "/api/admin/users", {"username": "sneaky"}),
+        ("post", "/api/admin/users/tester/status", {"active": False}),
+        ("post", "/api/admin/users/plain-user/role", {"role": "admin"}),
+        ("get", "/api/admin/audit", None),
+    ]:
+        r = getattr(user, method)(path, json=body) if body else getattr(user, method)(path)
+        assert r.status_code == 403, path
+    assert AUTH.get_user("sneaky") is None and AUTH.get_user("plain-user")["role"] == "user"
+
+    mgr = AuthManager(db_path=AUTH.db_path)
+    admins = [u["username"] for u in mgr.list_users() if u["role"] == "admin" and u["active"]]
+    assert admins == ["tester"]
+    assert client.post("/api/admin/users/tester/status", json={"active": False}).status_code == 400
+    assert client.post("/api/admin/users/tester/role", json={"role": "user"}).status_code == 400
+    assert client.delete("/api/admin/users/tester").status_code == 400
+
+
+def test_disabling_or_resetting_an_account_signs_it_out_at_once():
+    victim = signed_in_client("short-lived")
+    ds = victim.post("/api/samples/housing_regression").json()["dataset_id"]
+    assert client.post("/api/admin/users/short-lived/status", json={"active": False}).status_code == 200
+    assert victim.get("/api/catalog").status_code == 401
+    assert TestClient(app).post("/api/auth/login", json={"username": "short-lived", "password": TEST_PASSWORD}).status_code == 401
+    client.post("/api/admin/users/short-lived/status", json={"active": True})
+
+    # A password reset made by another process (manage_users.py) also ends sign-ins
+    again = signed_in_client("short-lived")
+    AuthManager(db_path=AUTH.db_path).set_password("short-lived", "reset by the cli tool")
+    assert again.get("/api/catalog").status_code == 401
+
+    # Deleting an account ends its sessions and its data is erased
+    third = TestClient(app)
+    third.post("/api/auth/login", json={"username": "short-lived", "password": "reset by the cli tool"})
+    assert third.get("/api/catalog").status_code == 200
+    assert client.delete("/api/admin/users/short-lived").status_code == 200
+    assert third.get("/api/catalog").status_code == 401
+    assert ds  # the dataset id existed; it is unreachable now
+
+
+def test_sign_out_ends_the_session_and_erases_its_data():
+    c = signed_in_client("leaver")
+    ds = c.post("/api/samples/housing_regression").json()["dataset_id"]
+    run_id = c.post("/api/run", json={"dataset_id": ds, "model_id": "linear_regression"}).json()["run_id"]
+    old_cookie = c.cookies.get(AUTH_COOKIE)
+    out = c.post("/api/auth/logout").json()
+    assert out["signed_out"] and out["datasets_removed"] == 1 and out["runs_removed"] == 1
+    replay = TestClient(app)
+    replay.cookies.set(AUTH_COOKIE, old_cookie)
+    assert replay.get(f"/api/runs/{run_id}/download/csv").status_code == 401
+    # Signing in again issues a different token and an empty workspace
+    c2 = signed_in_client("leaver")
+    assert c2.cookies.get(AUTH_COOKIE) != old_cookie
+    assert c2.get(f"/api/runs/{run_id}/download/csv").status_code == 404
+
+
+def test_sign_in_expires_after_idle_time():
+    c = signed_in_client("idle-user")
+    assert c.get("/api/catalog").status_code == 200
+    entry = AUTH._sessions[c.cookies.get(AUTH_COOKIE)]
+    entry.last_seen -= AUTH.idle_seconds - 5
+    assert c.get("/api/catalog").status_code == 200  # activity keeps it alive
+    entry.last_seen -= AUTH.idle_seconds + 1
+    assert c.get("/api/catalog").status_code == 401
+    # The absolute lifetime ends a sign-in even if it stays active
+    c = signed_in_client("idle-user")
+    AUTH._sessions[c.cookies.get(AUTH_COOKIE)].created -= AUTH.max_age_seconds + 1
+    assert c.get("/api/catalog").status_code == 401
+
+
+def test_cross_site_state_changes_are_refused():
+    evil = client.post("/api/samples/housing_regression", headers={"Origin": "https://evil.example"})
+    assert evil.status_code == 403
+    same = client.post("/api/samples/housing_regression", headers={"Origin": "http://testserver"})
+    assert same.status_code == 200
+    proxied = client.post(
+        "/api/samples/housing_regression",
+        headers={"Origin": "https://data.example.org", "X-Forwarded-Host": "data.example.org"},
+    )
+    assert proxied.status_code == 200
+    r = client.get("/api/health")
+    assert r.headers["x-frame-options"] == "DENY" and r.headers["x-content-type-options"] == "nosniff"
+
+
+def test_audit_log_records_activity_without_data_contents():
+    c = signed_in_client("audited")
+    secret = "secret-cell-value-9481"
+    c.post("/api/upload", files={"file": ("private.csv", f"a,b\n1,{secret}\n2,x\n3,y\n".encode())})
+    events = client.get("/api/admin/audit?username=audited").json()["events"]
+    kinds = [e["event"] for e in events]
+    assert "login" in kinds and "upload" in kinds
+    upload = next(e for e in events if e["event"] == "upload")
+    assert "private.csv" in upload["detail"] and secret not in json.dumps(events)
+
+
+def test_manage_users_cli(tmp_path, monkeypatch, capsys):
+    import manage_users
+
+    monkeypatch.setenv("STRATAFORGE_AUTH_DB", str(tmp_path / "cli.db"))
+    assert manage_users.main(["create", "ops", "--admin"]) == 0
+    temp = re.search(r"One-time password: (\S+)", capsys.readouterr().out).group(1)
+    mgr = AuthManager(db_path=str(tmp_path / "cli.db"))
+    assert mgr.authenticate("ops", temp, "x")[0]["must_change_password"] is True
+    assert manage_users.main(["create", "analyst"]) == 0
+    assert manage_users.main(["disable", "ops"]) == 1  # the only administrator
+    assert manage_users.main(["disable", "analyst"]) == 0
+    assert mgr.get_user("analyst")["active"] is False
+    capsys.readouterr()
+    assert manage_users.main(["list"]) == 0
+    assert "DISABLED" in capsys.readouterr().out

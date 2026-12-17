@@ -16,6 +16,8 @@
     currentParams: {},
     lastRun: null,
     guideStep: 0,
+    user: null,
+    appLoaded: false,
   };
 
   const GUIDE_STEPS = [
@@ -37,7 +39,7 @@
     {
       title: "4. Inspect Explainability & Download Outputs",
       body: `<p>Every completed run shows plain-English interpretation, crisp charts, feature drivers, a Leakage Audit, and a standardized <strong>Model Card</strong>.</p>
-             <p>Download your results as <strong>.csv</strong>, <strong>.html report</strong>, <strong>.json</strong>, <strong>Model Card (.md)</strong>, or <strong>reproducible Python code (.py)</strong>. You retain 100% ownership of your data, and can wipe your session anytime via <strong>Purge Data</strong>.</p>`,
+             <p>Download your results as <strong>.csv</strong>, <strong>.html report</strong>, <strong>.json</strong>, <strong>Model Card (.md)</strong>, <strong>reproducible Python code (.py)</strong>, or a ready-to-run <strong>Reproducibility Bundle (.zip)</strong> with the code and its data. You retain 100% ownership of your data, and can wipe it anytime via <strong>Purge Data</strong> (signing out wipes it too).</p>`,
     },
   ];
 
@@ -71,6 +73,7 @@
   }
 
   function switchNav(viewName) {
+    if (viewName === "admin") loadAdmin();
     document.querySelectorAll(".nav-tab").forEach((b) => {
       b.classList.toggle("is-active", b.dataset.nav === viewName);
     });
@@ -108,8 +111,308 @@
   }
 
   // ==================== BOOTSTRAP DATA ====================
+  // ==================== SIGN-IN & ACCOUNT ====================
+  // Every API call goes through fetch; if the sign-in has ended (expired, signed out
+  // elsewhere, account disabled) show the sign-in screen instead of failing silently.
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async (input, init) => {
+    const resp = await nativeFetch(input, init);
+    const url = String((input && input.url) || input);
+    if (url.startsWith("/api/") && !url.startsWith("/api/auth/")) {
+      if (resp.status === 401) {
+        showLogin("Your session has ended. Please sign in again.");
+      } else if (resp.status === 403) {
+        const body = await resp.clone().json().catch(() => null);
+        if (body && body.code === "password_change_required") showPasswordForm(true);
+      }
+    }
+    return resp;
+  };
+
+  function showAuthError(id, msg) {
+    const el = $(id);
+    el.textContent = msg || "";
+    el.hidden = !msg;
+  }
+
+  function showLogin(message) {
+    document.body.classList.add("is-locked");
+    $("password-form").hidden = true;
+    $("login-form").hidden = false;
+    showAuthError("login-error", message || "");
+    $("login-password").value = "";
+    setTimeout(() => ($("login-username").value ? $("login-password") : $("login-username")).focus(), 0);
+  }
+
+  function showPasswordForm(forced) {
+    document.body.classList.add("is-locked");
+    $("login-form").hidden = true;
+    $("password-form").hidden = false;
+    $("password-form").dataset.forced = forced ? "1" : "";
+    $("password-form-title").textContent = forced ? "Choose a new password" : "Change your password";
+    $("password-form-lead").textContent = forced
+      ? "Your password was set by an administrator or generated for you. Choose your own to continue."
+      : "Other devices signed in to this account will be signed out.";
+    $("btn-password-cancel").hidden = forced;
+    $("pw-username").value = STATE.user ? STATE.user.username : "";
+    ["pw-current", "pw-new", "pw-confirm"].forEach((id) => ($(id).value = ""));
+    showAuthError("password-error", "");
+    setTimeout(() => $("pw-current").focus(), 0);
+  }
+
+  function renderUserChip() {
+    const u = STATE.user;
+    $("user-chip").innerHTML = `${escapeHtml(u.username)}${u.role === "admin" ? '<span class="role-tag">admin</span>' : ""}`;
+    $("nav-admin").hidden = u.role !== "admin";
+  }
+
+  async function enterApp(user) {
+    STATE.user = user;
+    if (user.must_change_password) {
+      showPasswordForm(true);
+      return;
+    }
+    renderUserChip();
+    document.body.classList.remove("is-locked");
+    if (!STATE.appLoaded) {
+      STATE.appLoaded = true;
+      await loadAppData();
+    }
+  }
+
+  async function submitLogin(e) {
+    e.preventDefault();
+    const btn = $("btn-login");
+    btn.disabled = true;
+    showAuthError("login-error", "");
+    try {
+      const resp = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: $("login-username").value.trim(), password: $("login-password").value }),
+      });
+      const data = await safeJson(resp);
+      $("login-password").value = "";
+      if (STATE.appLoaded) {
+        // Signing in again after a session ended: the old session's data is gone, so start clean
+        window.location.reload();
+        return;
+      }
+      await enterApp(data);
+    } catch (err) {
+      showAuthError("login-error", err.message);
+      $("login-password").select();
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function submitPasswordChange(e) {
+    e.preventDefault();
+    const current = $("pw-current").value;
+    const next = $("pw-new").value;
+    if (next.length < 12) return showAuthError("password-error", "The new password must be at least 12 characters long.");
+    if (next !== $("pw-confirm").value) return showAuthError("password-error", "The two new passwords do not match.");
+    const btn = $("btn-change-password");
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/auth/change-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current_password: current, new_password: next }),
+      });
+      const data = await safeJson(resp);
+      ["pw-current", "pw-new", "pw-confirm"].forEach((id) => ($(id).value = ""));
+      await enterApp(data);
+      showToast("Password changed.");
+    } catch (err) {
+      showAuthError("password-error", err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function signOut() {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } finally {
+      window.location.reload();
+    }
+  }
+
+  function bindAuthEvents() {
+    $("login-form").addEventListener("submit", submitLogin);
+    $("password-form").addEventListener("submit", submitPasswordChange);
+    $("btn-password-signout").addEventListener("click", signOut);
+    $("btn-password-cancel").addEventListener("click", () => {
+      if (STATE.user && !STATE.user.must_change_password) document.body.classList.remove("is-locked");
+    });
+    $("btn-logout").addEventListener("click", signOut);
+    $("btn-account").addEventListener("click", () => showPasswordForm(false));
+    $("admin-create-form").addEventListener("submit", createAccount);
+    $("btn-admin-refresh").addEventListener("click", loadAdmin);
+    $("admin-users-table").addEventListener("click", onAdminAction);
+  }
+
+  // ==================== ADMINISTRATION (Users & Audit) ====================
+  function showSecret(text, password) {
+    const box = $("admin-secret");
+    box.innerHTML = `${escapeHtml(text)} One-time password: <code>${escapeHtml(password)}</code>
+      <br><span class="field-hint">Shown only once. The person must choose their own password at first sign-in.</span>`;
+    box.hidden = false;
+  }
+
+  function fmtTime(iso) {
+    if (!iso) return "never";
+    const d = new Date(iso);
+    return isNaN(d) ? iso : d.toLocaleString();
+  }
+
+  async function loadAdmin() {
+    if (!STATE.user || STATE.user.role !== "admin") return;
+    try {
+      const [usersRes, auditRes] = await Promise.all([fetch("/api/admin/users"), fetch("/api/admin/audit?limit=200")]);
+      const users = (await safeJson(usersRes)).users;
+      const events = (await safeJson(auditRes)).events;
+      $("admin-users-table").innerHTML =
+        `<thead><tr><th>Username</th><th>Role</th><th>Status</th><th>Last sign-in</th><th>Created</th><th>Signed in</th><th>Actions</th></tr></thead><tbody>` +
+        users
+          .map((u) => {
+            const self = u.username === STATE.user.username;
+            const name = escapeHtml(u.username);
+            const status = !u.active
+              ? '<span class="badge badge-fail">Disabled</span>'
+              : u.must_change_password
+              ? '<span class="badge badge-warn">Must set password</span>'
+              : '<span class="badge badge-pass">Active</span>';
+            return `<tr>
+              <td><strong>${name}</strong>${self ? " (you)" : ""}</td>
+              <td>${u.role === "admin" ? "Administrator" : "User"}</td>
+              <td>${status}</td>
+              <td>${escapeHtml(fmtTime(u.last_login_at))}</td>
+              <td>${escapeHtml(fmtTime(u.created_at))}${u.created_by ? ` by ${escapeHtml(u.created_by)}` : ""}</td>
+              <td>${u.active_sessions}</td>
+              <td><div class="admin-actions">
+                <button class="btn btn-secondary" type="button" data-admin-action="reset" data-user="${name}">Reset password</button>
+                <button class="btn btn-secondary" type="button" data-admin-action="${u.active ? "disable" : "enable"}" data-user="${name}">${u.active ? "Disable" : "Enable"}</button>
+                <button class="btn btn-secondary" type="button" data-admin-action="role" data-role="${u.role === "admin" ? "user" : "admin"}" data-user="${name}">${u.role === "admin" ? "Make user" : "Make admin"}</button>
+                ${self ? "" : `<button class="btn btn-outline-danger" type="button" data-admin-action="delete" data-user="${name}">Delete</button>`}
+              </div></td>
+            </tr>`;
+          })
+          .join("") +
+        "</tbody>";
+      $("admin-audit-table").innerHTML =
+        `<thead><tr><th>Time</th><th>Event</th><th>User</th><th>Address</th><th>Detail</th></tr></thead><tbody>` +
+        (events.length
+          ? events
+              .map(
+                (ev) => `<tr><td>${escapeHtml(fmtTime(ev.at))}</td><td>${escapeHtml(ev.event)}</td><td>${escapeHtml(ev.username || "-")}</td><td>${escapeHtml(ev.address || "-")}</td><td>${escapeHtml(ev.detail || "")}</td></tr>`
+              )
+              .join("")
+          : '<tr><td colspan="5">No events yet.</td></tr>') +
+        "</tbody>";
+    } catch (err) {
+      showToast(`Could not load accounts: ${err.message}`);
+    }
+  }
+
+  async function createAccount(e) {
+    e.preventDefault();
+    try {
+      const resp = await fetch("/api/admin/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: $("new-username").value.trim(), role: $("new-role").value }),
+      });
+      const data = await safeJson(resp);
+      $("new-username").value = "";
+      showSecret(`Account '${data.user.username}' created.`, data.temporary_password);
+      loadAdmin();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function onAdminAction(e) {
+    const btn = e.target.closest("[data-admin-action]");
+    if (!btn) return;
+    const user = btn.dataset.user;
+    const action = btn.dataset.adminAction;
+    const path = `/api/admin/users/${encodeURIComponent(user)}`;
+    const post = (url, body) =>
+      fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    try {
+      if (action === "reset") {
+        if (!confirm(`Reset the password of '${user}'? They will be signed out and their in-memory data erased.`)) return;
+        const data = await safeJson(await post(`${path}/reset-password`));
+        showSecret(`Password of '${user}' reset.`, data.temporary_password);
+      } else if (action === "disable" || action === "enable") {
+        if (action === "disable" && !confirm(`Disable '${user}'? They will be signed out at once and cannot sign in until re-enabled.`)) return;
+        await safeJson(await post(`${path}/status`, { active: action === "enable" }));
+        showToast(`Account '${user}' ${action}d.`);
+      } else if (action === "role") {
+        await safeJson(await post(`${path}/role`, { role: btn.dataset.role }));
+        showToast(`Account '${user}' is now ${btn.dataset.role === "admin" ? "an administrator" : "a user"}.`);
+      } else if (action === "delete") {
+        if (!confirm(`Delete the account '${user}' permanently?`)) return;
+        await safeJson(await fetch(path, { method: "DELETE" }));
+        showToast(`Account '${user}' deleted.`);
+      }
+      if (user === STATE.user.username && (action === "reset" || action === "disable" || action === "role")) {
+        window.location.reload();
+        return;
+      }
+      loadAdmin();
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  // ==================== DOWNLOADS ====================
+  async function downloadFile(url, fallbackName) {
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) {
+        const body = await resp.json().catch(() => null);
+        throw new Error((body && body.detail) || `Download failed (HTTP ${resp.status}).`);
+      }
+      const blob = await resp.blob();
+      const cd = resp.headers.get("Content-Disposition") || "";
+      const m = cd.match(/filename="([^"]+)"/);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = m ? m[1] : fallbackName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+      return true;
+    } catch (err) {
+      showToast(err.message);
+      return false;
+    }
+  }
+
   async function init() {
     bindEvents();
+    bindAuthEvents();
+    let me = null;
+    try {
+      const resp = await nativeFetch("/api/auth/me");
+      if (resp.ok) me = await resp.json();
+      if (me && !me.authenticated) me = null;
+    } catch {
+      me = null;
+    }
+    if (me) {
+      await enterApp(me);
+    } else {
+      showLogin("");
+    }
+  }
+
+  async function loadAppData() {
     const [metaRes, catRes, govRes] = await Promise.all([
       fetch("/api/meta"),
       fetch("/api/catalog"),
@@ -199,7 +502,9 @@
       parsed = null;
     }
     if (!resp.ok) {
-      throw new Error((parsed && parsed.detail) || `HTTP ${resp.status}: ${text.slice(0, 140)}`);
+      let detail = parsed && parsed.detail;
+      if (Array.isArray(detail)) detail = detail.map((d) => d.msg || String(d)).join("; ");
+      throw new Error(detail || `HTTP ${resp.status}: ${text.slice(0, 140)}`);
     }
     if (!parsed) {
       throw new Error("Server returned a non-JSON response.");
@@ -299,6 +604,18 @@
       });
       sel.addEventListener("change", () => reparseDataset({ sheet_name: sel.value }));
       ctrl.appendChild(sel);
+    }
+    if (data.valid && data.dataset_id) {
+      const tbl = document.createElement("button");
+      tbl.className = "btn btn-secondary btn-sm";
+      tbl.type = "button";
+      const isDoc = [".docx", ".pdf", ".py"].includes(data.extension);
+      tbl.textContent = isDoc ? "Download Extracted Table (.csv)" : "Download Parsed Table (.csv)";
+      tbl.title = "The table exactly as the models see it";
+      tbl.addEventListener("click", () =>
+        downloadFile(`/api/datasets/${encodeURIComponent(data.dataset_id)}/table.csv`, "table.csv")
+      );
+      ctrl.appendChild(tbl);
     }
     if (data.extension === ".docx" && data.docx_has_tables) {
       const btn = document.createElement("button");
@@ -986,8 +1303,8 @@
       if (!btn || !STATE.lastRun) return;
       const fmt = btn.dataset.download;
       const url = `/api/runs/${encodeURIComponent(STATE.lastRun.run_id)}/download/${encodeURIComponent(fmt)}`;
-      window.location.href = url;
-      showToast(`Downloading ${fmt.toUpperCase()} export...`);
+      const label = fmt === "bundle" ? "reproducibility bundle" : `${fmt.toUpperCase()} export`;
+      downloadFile(url, `${STATE.lastRun.model_id}_${fmt}`).then((ok) => ok && showToast(`Downloaded ${label}.`));
     });
   }
 
