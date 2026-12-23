@@ -15,6 +15,7 @@
     currentConfig: {},
     currentParams: {},
     lastRun: null,
+    lastRunUrl: null, // where the shown run lives: this session, or a saved project
     guideStep: 0,
     user: null,
     appLoaded: false,
@@ -41,7 +42,7 @@
     {
       title: "4. Inspect Explainability & Download Outputs",
       body: `<p>Every completed run shows plain-English interpretation, crisp charts, feature drivers, a Leakage Audit, and a standardized <strong>Model Card</strong>.</p>
-             <p>Download your results as <strong>.csv</strong>, <strong>.html report</strong>, <strong>.json</strong>, <strong>Model Card (.md)</strong>, <strong>reproducible Python code (.py)</strong>, or a ready-to-run <strong>Reproducibility Bundle (.zip)</strong> with the code and its data. You retain 100% ownership of your data, and can wipe it anytime via <strong>Purge Data</strong> (signing out wipes it too).</p>`,
+             <p>Download your results as <strong>.csv</strong>, <strong>.html report</strong>, <strong>.json</strong>, <strong>Model Card (.md)</strong>, <strong>reproducible Python code (.py)</strong>, a <strong>notebook (.ipynb)</strong>, the <strong>trained model</strong>, or a ready-to-run <strong>Reproducibility Bundle (.zip)</strong> with the code and its data. You retain 100% ownership of your data, and can wipe it anytime via <strong>Purge Data</strong> (signing out wipes it too). To keep a run, use <strong>Save to project</strong>: saved runs stay under <strong>Projects</strong> until you delete them.</p>`,
     },
   ];
 
@@ -210,11 +211,12 @@
     }
   }
 
-  const VIEWS = ["workbench", "catalog", "docs", "legal", "profile", "admin"];
+  const VIEWS = ["workbench", "projects", "catalog", "docs", "legal", "profile", "admin"];
 
   function switchNav(viewName) {
     if (viewName === "admin") loadAdmin();
     if (viewName === "profile") loadProfile();
+    if (viewName === "projects") window.SFProjects.refresh();
     document.querySelectorAll(".nav-tab, #btn-account").forEach((b) => {
       const on = b.dataset.nav === viewName;
       b.classList.toggle("is-active", on);
@@ -492,7 +494,7 @@
       STATE.dataset &&
       !(await confirmAction({
         title: "Sign out?",
-        body: "Signing out erases your uploaded data and results from server memory. Download anything you want to keep first.",
+        body: "Signing out erases your uploaded data and unsaved results. Save to a project or download anything you want to keep first.",
         confirmLabel: "Sign out",
       }))
     )
@@ -757,7 +759,7 @@
       } else if (action === "delete") {
         const ok = await confirmAction({
           title: `Delete '${user}'?`,
-          body: "The account is deleted for good and its in-memory data erased. This cannot be undone.",
+          body: "The account is deleted for good, with its saved projects and unsaved data. This cannot be undone.",
           confirmLabel: "Delete account",
         });
         if (!ok) return;
@@ -1405,6 +1407,9 @@
       }
       pSec.appendChild(div);
     });
+    $("cfg-tune-section").hidden = !model.tunable;
+    $("tune-on").checked = false;
+    $("tune-options").hidden = true;
 
     await liveValidateSelectedModel();
   }
@@ -1455,7 +1460,8 @@
     const errBox = $("run-error");
     errBox.hidden = true;
     btn.disabled = true;
-    btn.textContent = "Running Leakage-Guarded Pipeline...";
+    const tune_trials = $("tune-on").checked ? Number($("tune-trials").value) : 0;
+    btn.textContent = tune_trials ? "Tuning (up to about a minute)..." : "Running Leakage-Guarded Pipeline...";
 
     try {
       const resp = await fetch("/api/run", {
@@ -1466,14 +1472,12 @@
           model_id: STATE.selectedModelId,
           config: STATE.currentConfig,
           params: STATE.currentParams,
+          tune_trials,
         }),
       });
       const data = await safeJson(resp);
-      STATE.lastRun = data;
       setWorkflowStep(4);
-      renderResults(data);
-      $("panel-results").hidden = false;
-      $("panel-results").scrollIntoView({ behavior: "smooth", block: "start" });
+      showRun(data, `/api/runs/${encodeURIComponent(data.run_id)}`, "");
       showToast(`Completed ${data.model_name} in ${data.execution_time_ms} ms.`);
     } catch (err) {
       showNotice(errBox, err.message);
@@ -1481,6 +1485,27 @@
       btn.disabled = false;
       btn.textContent = "Validate & Apply Model";
     }
+  }
+
+  /** Show a run's results in the Workbench. ``savedIn`` is set for runs opened from a project. */
+  function showRun(run, url, savedIn) {
+    STATE.lastRun = run;
+    STATE.lastRunUrl = url;
+    renderResults(run);
+    if (savedIn) $("res-runtime-meta").textContent += ` · ${savedIn}`;
+    $("btn-save-run").hidden = !!savedIn;
+    $("btn-download-model").hidden = !run.has_model;
+    $("panel-results").hidden = false;
+    const reveal = () => $("panel-results").scrollIntoView({ behavior: "smooth", block: "start" });
+    if ($("view-workbench").classList.contains("is-active")) return reveal();
+    window.addEventListener("hashchange", () => setTimeout(reveal, 0), { once: true });
+    navigate("workbench");
+  }
+
+  async function openSavedDataset(url) {
+    const data = await postJson(url);
+    navigate("workbench");
+    handleIngestionResponse(data);
   }
 
   /** Draw (or redraw, after a theme change) the charts of the last run. */
@@ -1547,6 +1572,16 @@
         }))
       );
       diagPane.appendChild(tblWrap);
+    }
+    const settings = Object.entries(res.params_used || {});
+    if (settings.length) {
+      const h = document.createElement("h3");
+      h.className = "sub-title";
+      h.style.marginTop = "18px";
+      h.textContent = res.tuning ? "Settings Used (Chosen by Tuning)" : "Settings Used";
+      const wrap = document.createElement("div");
+      renderTableInto(wrap, ["Setting", "Value"], settings.map(([k, v]) => ({ Setting: k, Value: v })));
+      diagPane.append(h, wrap);
     }
     (res.tables || []).forEach((tbl) => {
       const h = document.createElement("h3");
@@ -1623,7 +1658,7 @@
         STATE.dataset &&
         !(await confirmAction({
           title: "Erase your data?",
-          body: "All of your uploaded datasets and model results will be erased from server memory. Download anything you want to keep first.",
+          body: "Your uploaded datasets and unsaved results will be erased from server memory. Saved projects are kept.",
           confirmLabel: "Erase data",
         }))
       )
@@ -1634,6 +1669,8 @@
         STATE.dataset = null;
         STATE.selectedModelId = null;
         STATE.lastRun = null;
+        window.SFProjects.forgetSession();
+        if ($("view-projects").classList.contains("is-active")) window.SFProjects.refresh();
         $("panel-validation").hidden = true;
         $("panel-modeling").hidden = true;
         $("panel-results").hidden = true;
@@ -1713,6 +1750,22 @@
 
     // Run button
     $("btn-run-model").addEventListener("click", executeSelectedModel);
+    $("tune-on").addEventListener("change", (e) => ($("tune-options").hidden = !e.target.checked));
+    $("btn-save-run").addEventListener("click", () =>
+      window.SFProjects.save(STATE.lastRun.run_id).catch((err) => showError(err.message))
+    );
+    window.SFProjects.init({
+      getJson: async (url) => safeJson(await fetch(url)),
+      del: async (url) => safeJson(await fetch(url, { method: "DELETE" })),
+      postJson,
+      onFormSubmit,
+      showAuthError,
+      showToast,
+      showError,
+      confirmAction,
+      showRun,
+      openDataset: openSavedDataset,
+    });
 
     // Results tabs
     document.querySelectorAll("[data-res-tab]").forEach((btn) => {
@@ -1730,8 +1783,8 @@
       const btn = e.target.closest("[data-download]");
       if (!btn || !STATE.lastRun) return;
       const fmt = btn.dataset.download;
-      const url = `/api/runs/${encodeURIComponent(STATE.lastRun.run_id)}/download/${encodeURIComponent(fmt)}`;
-      const label = fmt === "bundle" ? "reproducibility bundle" : `${fmt.toUpperCase()} export`;
+      const url = `${STATE.lastRunUrl}/download/${encodeURIComponent(fmt)}`;
+      const label = { bundle: "reproducibility bundle", model: "trained model" }[fmt] || `${fmt.toUpperCase()} export`;
       downloadFile(url, `${STATE.lastRun.model_id}_${fmt}`).then((ok) => ok && showToast(`Downloaded ${label}.`));
     });
   }

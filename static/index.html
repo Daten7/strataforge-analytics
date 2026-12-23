@@ -143,15 +143,16 @@
       <div class="header-menu" id="header-menu">
         <nav class="main-nav" aria-label="Primary navigation">
           <button class="nav-tab is-active" id="nav-workbench" data-nav="workbench" type="button" aria-current="page">Workbench</button>
-          <button class="nav-tab" id="nav-catalog" data-nav="catalog" type="button">Model Taxonomy</button>
-          <button class="nav-tab" id="nav-docs" data-nav="docs" type="button">Documentation</button>
+          <button class="nav-tab" id="nav-projects" data-nav="projects" type="button">Projects</button>
+          <button class="nav-tab" id="nav-catalog" data-nav="catalog" type="button">Models</button>
+          <button class="nav-tab" id="nav-docs" data-nav="docs" type="button">Docs</button>
           <button class="nav-tab" id="nav-legal" data-nav="legal" type="button">Terms &amp; Rights</button>
           <button class="nav-tab" id="nav-admin" data-nav="admin" type="button" title="Users &amp; audit log" hidden>Admin</button>
         </nav>
         <div class="header-actions">
           <button class="btn btn-ghost btn-sm" id="btn-open-guide" type="button" title="Open the quick guide">Guide</button>
-          <button class="btn btn-outline-danger btn-sm" id="btn-purge-session" type="button" title="Erase your uploaded data and results from server memory">Purge Data</button>
-          <button class="btn btn-secondary btn-sm" id="btn-logout" type="button" title="Sign out and erase your data from server memory">Sign Out</button>
+          <button class="btn btn-outline-danger btn-sm" id="btn-purge-session" type="button" title="Erase your uploaded data and unsaved results from server memory">Purge Data</button>
+          <button class="btn btn-secondary btn-sm" id="btn-logout" type="button" title="Sign out and erase unsaved data from server memory">Sign Out</button>
         </div>
       </div>
 
@@ -189,7 +190,7 @@
             <h2 class="panel-title">1. Input Your Data</h2>
             <p class="panel-desc">Select a file from your computer or drag and drop below. Formats are verified by both extension and internal binary/text content.</p>
           </div>
-          <span class="meta-note">Max 50 MB &middot; Ephemeral session processing</span>
+          <span class="meta-note">Max 50 MB &middot; Erased at sign-out unless you save it</span>
         </div>
 
         <div class="upload-grid">
@@ -304,6 +305,18 @@
 
               <div class="form-section" id="cfg-columns-section"></div>
               <div class="form-section" id="cfg-params-section"></div>
+              <div class="form-section" id="cfg-tune-section" hidden>
+                <label class="checkbox-inline"><input type="checkbox" id="tune-on" /> <span>Tune these settings for me</span></label>
+                <div class="field-group" id="tune-options" hidden>
+                  <label class="field-label" for="tune-trials">Settings to try</label>
+                  <select class="select-input" id="tune-trials">
+                    <option value="10">10 (quick)</option>
+                    <option value="25" selected>25</option>
+                    <option value="50">50 (thorough)</option>
+                  </select>
+                  <span class="field-hint">Starts from the values above and stops after about 45 seconds. Only training rows are used to choose, so the test score stays honest.</span>
+                </div>
+              </div>
 
               <div class="config-actions">
                 <button class="btn btn-primary btn-block" id="btn-run-model" type="button">Validate &amp; Apply Model</button>
@@ -323,11 +336,14 @@
             <p class="panel-desc" id="res-runtime-meta"></p>
           </div>
           <div class="download-bar" id="download-bar">
-            <button class="btn btn-primary btn-sm" data-download="csv" type="button">Download Output (.csv)</button>
+            <button class="btn btn-primary btn-sm" id="btn-save-run" type="button">Save to project</button>
+            <button class="btn btn-secondary btn-sm" data-download="csv" type="button">Download Output (.csv)</button>
             <button class="btn btn-secondary btn-sm" data-download="html" type="button">Report (.html)</button>
             <button class="btn btn-secondary btn-sm" data-download="json" type="button">Metrics (.json)</button>
             <button class="btn btn-secondary btn-sm" data-download="modelcard" type="button">Model Card (.md)</button>
             <button class="btn btn-secondary btn-sm" data-download="python" type="button">Python Code (.py)</button>
+            <button class="btn btn-secondary btn-sm" data-download="notebook" type="button">Notebook (.ipynb)</button>
+            <button class="btn btn-secondary btn-sm" data-download="model" id="btn-download-model" type="button" title="The trained pipeline with a script that scores new rows">Trained Model (.zip)</button>
             <button class="btn btn-secondary btn-sm" data-download="bundle" type="button" title="The Python script together with the exact data it reads, pinned library versions and expected results">Reproducibility Bundle (.zip)</button>
           </div>
         </div>
@@ -351,6 +367,53 @@
         <div class="res-pane" id="res-pane-leakage" hidden></div>
         <div class="res-pane" id="res-pane-modelcard" hidden></div>
         <div class="res-pane" id="res-pane-code" hidden></div>
+      </section>
+    </section>
+
+    <!-- ==================== VIEW: PROJECTS ==================== -->
+    <section class="view-section" id="view-projects" aria-labelledby="projects-heading">
+      <div class="section-intro">
+        <h1 id="projects-heading" class="page-title">Projects</h1>
+        <p class="page-lead">Keep the runs that matter, return to them later, and compare them side by side.</p>
+      </div>
+
+      <div class="projects-layout">
+        <aside class="panel" aria-label="Your projects">
+          <form class="project-form" id="project-form" novalidate>
+            <label class="field-label" for="project-name">New project</label>
+            <div class="project-form-row">
+              <input class="text-input" id="project-name" maxlength="80" autocomplete="off" placeholder="e.g. Churn 2026" />
+              <button class="btn btn-primary" type="submit">Create</button>
+            </div>
+            <div class="auth-error" id="project-error" role="alert" hidden></div>
+          </form>
+          <div class="project-list" id="project-list"></div>
+          <p class="field-hint" id="project-usage"></p>
+        </aside>
+
+        <section class="panel" aria-labelledby="runs-heading">
+          <div class="panel-header">
+            <div>
+              <h2 class="panel-title" id="runs-heading">This session</h2>
+              <p class="panel-desc" id="runs-desc"></p>
+            </div>
+            <div class="download-bar" id="project-actions" hidden>
+              <button class="btn btn-secondary btn-sm" id="btn-project-rename" type="button">Rename</button>
+              <button class="btn btn-outline-danger btn-sm" id="btn-project-delete" type="button">Delete project</button>
+            </div>
+          </div>
+          <p class="panel-desc" id="runs-empty"></p>
+          <div class="table-scroll" id="runs-scroll"><table class="data-table" id="runs-table"></table></div>
+        </section>
+      </div>
+
+      <section class="panel" id="panel-compare" aria-labelledby="compare-heading" hidden>
+        <div class="panel-header">
+          <h2 class="panel-title" id="compare-heading">Comparison</h2>
+          <button class="btn btn-ghost btn-sm" id="btn-compare-clear" type="button">Clear</button>
+        </div>
+        <div class="compat-box" id="compare-note" role="status"></div>
+        <div class="table-scroll" id="compare-scroll"><table class="data-table compare-table" id="compare-table"></table></div>
       </section>
     </section>
 
@@ -482,7 +545,7 @@
       <section class="panel panel-danger" aria-labelledby="pf-delete-heading">
         <h2 class="panel-title" id="pf-delete-heading">Delete Account</h2>
         <p class="panel-desc">
-          Permanently deletes your account, signs you out everywhere and erases your uploaded data and results. This cannot be undone.
+          Permanently deletes your account, signs you out everywhere and erases your uploaded data, results and saved projects. This cannot be undone.
           The audit log keeps its record of past activity (never file contents).
         </p>
         <form class="profile-form" id="profile-delete-form" novalidate>
@@ -535,7 +598,7 @@
         <div class="panel-header">
           <div>
             <h2 class="panel-title" id="admin-users-heading">Accounts</h2>
-            <p class="panel-desc">Disabling, deleting or resetting an account signs it out at once and erases its in-memory data.</p>
+            <p class="panel-desc">Disabling, deleting or resetting an account signs it out at once and erases its unsaved data. Deleting also erases its saved projects.</p>
           </div>
           <button class="btn btn-ghost btn-sm" id="btn-admin-refresh" type="button">Refresh</button>
         </div>
@@ -557,7 +620,7 @@
   <footer class="site-footer">
     <div class="footer-inner">
       <div>
-        <strong id="footer-brand-name">StrataForge</strong> &middot; Ephemeral session processing &middot; You retain 100% ownership of your data and outputs.
+        <strong id="footer-brand-name">StrataForge</strong> &middot; Nothing is kept unless you save it &middot; You retain 100% ownership of your data and outputs.
       </div>
       <div class="footer-links">
         <button class="link-btn" data-nav="docs" type="button">Documentation</button>
@@ -601,12 +664,52 @@
     </div>
   </dialog>
 
+  <dialog class="modal" id="save-modal" aria-labelledby="save-title">
+    <form class="modal-card modal-card-sm" id="save-form" novalidate>
+      <h2 class="modal-title" id="save-title">Save to a project</h2>
+      <p class="modal-body">Stores this run on the server with its data file, outputs and trained model, until you delete it.</p>
+      <div class="field-group">
+        <label class="field-label" for="save-project">Project</label>
+        <select class="select-input" id="save-project"></select>
+      </div>
+      <div class="field-group" id="save-name-group">
+        <label class="field-label" for="save-name">Project name</label>
+        <input class="text-input" id="save-name" maxlength="80" autocomplete="off" />
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="save-note">Note (optional)</label>
+        <input class="text-input" id="save-note" maxlength="500" autocomplete="off" placeholder="What did you try?" />
+      </div>
+      <div class="auth-error" id="save-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="btn-save-cancel" type="button">Cancel</button>
+        <button class="btn btn-primary" type="submit">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="rename-modal" aria-labelledby="rename-title">
+    <form class="modal-card modal-card-sm" id="rename-form" novalidate>
+      <h2 class="modal-title" id="rename-title">Rename project</h2>
+      <div class="field-group">
+        <label class="field-label" for="rename-name">Project name</label>
+        <input class="text-input" id="rename-name" maxlength="80" autocomplete="off" />
+      </div>
+      <div class="auth-error" id="rename-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="btn-rename-cancel" type="button">Cancel</button>
+        <button class="btn btn-primary" type="submit">Rename</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- Notifications -->
   <div class="toast-stack" id="toast-stack" role="region" aria-label="Notifications"></div>
 
   <script src="/static/js/charts.js"></script>
   <script src="/static/js/docs_content.js"></script>
   <script src="/static/js/legal_view.js"></script>
+  <script src="/static/js/projects.js"></script>
   <script src="/static/js/app.js"></script>
 </body>
 </html>

@@ -2,29 +2,35 @@
 
 from __future__ import annotations
 
+import datetime
+import hashlib
 import os
 import re
 import uuid
 from contextlib import asynccontextmanager, contextmanager
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 from urllib.parse import urlsplit
 
 import pandas as pd
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.brand import BRAND
-from app.engine import _df_preview, run_model
+from app.engine import TUNE_MAX_TRIALS, _df_preview, run_model, tunable_params
 from app.exports import (
     export_csv_bytes,
     export_html_report,
     export_json_bytes,
     export_model_card_markdown,
+    export_notebook,
     export_reproducibility_bundle,
+    export_trained_model,
+    serialize_model,
 )
 from app.codegen import DOCUMENT_EXTENSIONS, bundle_data_filename, table_schema
 from app.governance import GOVERNANCE_CONTENT
@@ -42,6 +48,7 @@ from app.auth import (
     signup_enabled,
 )
 from app.mailer import email_enabled, send_email
+from app.projects import ProjectError, ProjectNotFound, ProjectStore
 from app.session_store import SessionStore
 from app.validator import (
     BLOCKED_UNSAFE_EXTENSIONS,
@@ -80,6 +87,8 @@ if _cors_origins:
 STORE = SessionStore()
 # Accounts, sign-in sessions, throttling and audit log (SQLite, see app/auth.py)
 AUTH = AuthManager()
+# Runs people chose to keep (on disk, see app/projects.py)
+PROJECTS = ProjectStore()
 
 # Reachable without signing in. Everything else under /api/ needs a session.
 PUBLIC_API_PATHS = {
@@ -350,6 +359,17 @@ class RunModelRequest(BaseModel):
     model_id: str
     config: Dict[str, Any] = {}
     params: Dict[str, Any] = {}
+    # Settings to try before the final fit (0: use the given parameters as they are)
+    tune_trials: int = Field(0, ge=0, le=TUNE_MAX_TRIALS)
+
+
+class ProjectRequest(BaseModel):
+    name: str = ""
+
+
+class SaveRunRequest(BaseModel):
+    run_id: str
+    note: str = ""
 
 
 def _ingest_bytes(
@@ -390,6 +410,8 @@ def _ingest_bytes(
         "dataset_id": dataset_id,
         "filename": filename,
         "raw": raw,
+        # Same key, same table: two runs can only be compared fairly on the same data
+        "data_key": hashlib.sha256(raw).hexdigest() + f"|{parsed['selected_sheet'] or ''}|{parsed['docx_mode_used'] or ''}",
         "df": df,
         "extension": parsed["extension"],
         "format_label": parsed["format_label"],
@@ -450,7 +472,10 @@ def api_meta() -> Dict[str, Any]:
 
 @app.get("/api/catalog")
 def api_catalog() -> Dict[str, Any]:
-    return get_catalog_payload()
+    payload = get_catalog_payload()
+    for category in payload["categories"]:
+        category["models"] = [{**m, "tunable": bool(tunable_params(m))} for m in category["models"]]
+    return payload
 
 
 @app.get("/api/governance")
@@ -532,6 +557,7 @@ def api_run_model(request: Request, req: RunModelRequest) -> Dict[str, Any]:
     ds = STORE.get_dataset(_sid(request), req.dataset_id)
     if not ds:
         raise HTTPException(status_code=404, detail="Dataset session not found. Please upload your file again.")
+    artifacts: Dict[str, Any] = {}
     try:
         with _rate_limited(request, AUTH.run_limiter, "model run"):
             result, out_df = run_model(
@@ -541,6 +567,8 @@ def api_run_model(request: Request, req: RunModelRequest) -> Dict[str, Any]:
                 model_id=req.model_id,
                 config=req.config,
                 params=req.params,
+                tune_trials=req.tune_trials,
+                artifacts=artifacts,
                 source={
                     "extension": ds["extension"],
                     "selected_sheet": ds["selected_sheet"],
@@ -550,6 +578,7 @@ def api_run_model(request: Request, req: RunModelRequest) -> Dict[str, Any]:
                     "table_schema": table_schema(ds["df"]) if ds["extension"] in DOCUMENT_EXTENSIONS else None,
                 },
             )
+            model = serialize_model(artifacts)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except HTTPException:
@@ -559,83 +588,262 @@ def api_run_model(request: Request, req: RunModelRequest) -> Dict[str, Any]:
 
     run_id = str(uuid.uuid4())[:12]
     result["run_id"] = run_id
-    _audit(request, "model_run", f"model={req.model_id} dataset={req.dataset_id} run={run_id}")
+    result["has_model"] = model is not None
+    result["completed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    _audit(
+        request,
+        "model_run",
+        f"model={req.model_id} dataset={req.dataset_id} run={run_id}" + (f" tuning={req.tune_trials}" if req.tune_trials else ""),
+    )
     STORE.add_run(_sid(request), run_id, {
         "run_id": run_id,
         "dataset_id": req.dataset_id,
         # Keep the small dataset metadata the exports need, so a run stays downloadable
         # even if its dataset is later evicted from memory
-        "dataset_meta": {"filename": ds["filename"], "profile": ds["profile"]},
+        "dataset_meta": {"filename": ds["filename"], "profile": ds["profile"], "data_key": ds["data_key"]},
         "result": result,
         "out_df": out_df,
+        "model": model,
     })
     return result
 
 
+def _run_summary(result: Dict[str, Any], dataset_meta: Dict[str, Any]) -> Dict[str, Any]:
+    """The part of a run that history lists and comparisons show."""
+    config = result["config_used"]
+    return {
+        "run_id": result["run_id"],
+        "completed_at": result["completed_at"],
+        "model_id": result["model_id"],
+        "model_name": result["model_name"],
+        "category": result["category"],
+        "category_name": result["category_name"],
+        "dataset": dataset_meta["filename"],
+        "data_key": dataset_meta["data_key"],
+        "target": config.get("target_col"),
+        "features": config.get("feature_cols"),
+        "params": result["params_used"],
+        "tuned": bool(result.get("tuning")),
+        "metrics": result["metrics"],
+        "has_model": result["has_model"],
+    }
+
+
+@app.get("/api/runs")
+def api_session_runs(request: Request) -> Dict[str, Any]:
+    """The runs of this sign-in that are still in memory, newest first."""
+    return {"runs": [{**_run_summary(e["result"], e["dataset_meta"]), "id": e["run_id"]} for e in STORE.list_runs(_sid(request))]}
+
+
+@app.get("/api/runs/{run_id}")
+def api_session_run(request: Request, run_id: str) -> Dict[str, Any]:
+    entry = STORE.get_run(_sid(request), run_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Run not found or session was purged.")
+    return entry["result"]
+
+
+def _file(data: bytes, media_type: str, filename: str) -> Response:
+    return Response(
+        content=data, media_type=media_type, headers={"Content-Disposition": f'attachment; filename="{filename}"'}
+    )
+
+
+def _export_run(
+    fmt: str,
+    res: Dict[str, Any],
+    dataset_meta: Dict[str, Any],
+    output_csv: Callable[[], bytes],
+    model: Callable[[], Optional[Dict[str, Any]]],
+    dataset: Callable[[], Dict[str, Any]],
+) -> Response:
+    """Build one download. The callables fetch the larger parts only when a format needs them."""
+    base = f"{res['model_id']}_{res['run_id']}"
+    if fmt == "csv":
+        return _file(output_csv(), "text/csv; charset=utf-8", f"{base}_output.csv")
+    if fmt == "json":
+        return _file(export_json_bytes(res, dataset_meta), "application/json; charset=utf-8", f"{base}_results.json")
+    if fmt == "html":
+        return _file(export_html_report(res, dataset_meta), "text/html; charset=utf-8", f"{base}_report.html")
+    if fmt == "modelcard":
+        return _file(export_model_card_markdown(res), "text/markdown; charset=utf-8", f"{base}_model_card.md")
+    if fmt == "python":
+        return _file(res["python_code"].encode("utf-8"), "text/x-python; charset=utf-8", f"{base}_pipeline.py")
+    if fmt == "notebook":
+        return _file(export_notebook(res), "application/x-ipynb+json", f"{base}_notebook.ipynb")
+    if fmt == "bundle":
+        return _file(export_reproducibility_bundle(res, dataset()), "application/zip", f"{base}_bundle.zip")
+    if fmt == "model":
+        packed = model()
+        if packed is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No trained model to download: only regression, classification and AutoML runs have one, up to 100 MB.",
+            )
+        return _file(export_trained_model(res, packed), "application/zip", f"{base}_model.zip")
+    raise HTTPException(status_code=400, detail=f"Unsupported export format '{fmt}'.")
+
+
 @app.get("/api/runs/{run_id}/download/{fmt}")
 def api_download_run(request: Request, run_id: str, fmt: str) -> Response:
-    run_entry = STORE.get_run(_sid(request), run_id)
-    if not run_entry:
+    entry = STORE.get_run(_sid(request), run_id)
+    if not entry:
         raise HTTPException(status_code=404, detail="Run not found or session was purged.")
-    ds = run_entry["dataset_meta"]
-    res = run_entry["result"]
-    base_name = f"{res['model_id']}_{run_id}"
 
-    if fmt == "csv":
-        data = export_csv_bytes(run_entry["out_df"])
-        return Response(
-            content=data,
-            media_type="text/csv; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{base_name}_output.csv"'},
-        )
-    if fmt == "json":
-        data = export_json_bytes(res, ds)
-        return Response(
-            content=data,
-            media_type="application/json; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{base_name}_results.json"'},
-        )
-    if fmt == "html":
-        data = export_html_report(res, ds)
-        return Response(
-            content=data,
-            media_type="text/html; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{base_name}_report.html"'},
-        )
-    if fmt == "modelcard":
-        data = export_model_card_markdown(res)
-        return Response(
-            content=data,
-            media_type="text/markdown; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{base_name}_model_card.md"'},
-        )
-    if fmt == "bundle":
-        dataset = STORE.get_dataset(_sid(request), run_entry["dataset_id"])
-        if not dataset:
+    def dataset() -> Dict[str, Any]:
+        found = STORE.get_dataset(_sid(request), entry["dataset_id"])
+        if not found:
             raise HTTPException(
                 status_code=410,
                 detail="The dataset behind this run is no longer in memory, so its data cannot be bundled. "
                 "Upload the file again and re-run the model.",
             )
-        data = export_reproducibility_bundle(res, dataset)
-        return Response(
-            content=data,
-            media_type="application/zip",
-            headers={"Content-Disposition": f'attachment; filename="{base_name}_bundle.zip"'},
+        return found
+
+    return _export_run(
+        fmt,
+        entry["result"],
+        entry["dataset_meta"],
+        output_csv=lambda: export_csv_bytes(entry["out_df"]),
+        model=lambda: entry["model"],
+        dataset=dataset,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Saved projects (kept on disk until their owner deletes them)
+# ---------------------------------------------------------------------------
+
+@app.exception_handler(ProjectError)
+def _project_error(_request: Request, exc: ProjectError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=404 if isinstance(exc, ProjectNotFound) else 400)
+
+
+def _owner(request: Request) -> str:
+    return _user(request)["uid"]
+
+
+@app.get("/api/projects")
+def api_list_projects(request: Request) -> Dict[str, Any]:
+    return PROJECTS.list_projects(_owner(request))
+
+
+@app.post("/api/projects")
+def api_create_project(request: Request, req: ProjectRequest) -> Dict[str, Any]:
+    project = PROJECTS.create_project(_owner(request), req.name)
+    _audit(request, "project_created", f"project={project['id']}")
+    return project
+
+
+@app.get("/api/projects/{project_id}")
+def api_get_project(request: Request, project_id: str) -> Dict[str, Any]:
+    return PROJECTS.get_project(_owner(request), project_id)
+
+
+@app.post("/api/projects/{project_id}")
+def api_rename_project(request: Request, project_id: str, req: ProjectRequest) -> Dict[str, Any]:
+    return {"id": project_id, "name": PROJECTS.rename_project(_owner(request), project_id, req.name)}
+
+
+@app.delete("/api/projects/{project_id}")
+def api_delete_project(request: Request, project_id: str) -> Dict[str, Any]:
+    PROJECTS.delete_project(_owner(request), project_id)
+    _audit(request, "project_deleted", f"project={project_id}")
+    return {"deleted": True}
+
+
+@app.post("/api/projects/{project_id}/runs")
+def api_save_run(request: Request, project_id: str, req: SaveRunRequest) -> Dict[str, Any]:
+    """Keep a run of this session, with the file it used, its outputs and its trained model."""
+    entry = STORE.get_run(_sid(request), req.run_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Run not found or session was purged.")
+    ds = STORE.get_dataset(_sid(request), entry["dataset_id"])
+    if not ds:
+        raise HTTPException(status_code=410, detail="The dataset behind this run is no longer in memory. Run the model again to save it.")
+    model = entry["model"]
+    saved_id = PROJECTS.save_run(
+        _owner(request),
+        project_id,
+        summary=_run_summary(entry["result"], entry["dataset_meta"]),
+        payload={
+            "result": jsonable_encoder(entry["result"]),
+            "dataset_meta": jsonable_encoder(entry["dataset_meta"]),
+            "model_info": model["info"] if model else None,
+        },
+        output_csv=export_csv_bytes(entry["out_df"]),
+        model=model["model"] if model else None,
+        dataset={
+            "data_key": ds["data_key"],
+            "filename": ds["filename"],
+            "raw": ds["raw"],
+            "sheet_name": ds["selected_sheet"],
+            "docx_mode": ds["docx_mode_used"],
+        },
+        note=req.note,
+    )
+    _audit(request, "run_saved", f"run={req.run_id} project={project_id}")
+    return {"id": saved_id, "project_id": project_id}
+
+
+@app.get("/api/projects/{project_id}/runs/{run_id}")
+def api_get_saved_run(request: Request, project_id: str, run_id: str) -> Dict[str, Any]:
+    return PROJECTS.load_run(_owner(request), project_id, run_id)["result"]
+
+
+@app.delete("/api/projects/{project_id}/runs/{run_id}")
+def api_delete_saved_run(request: Request, project_id: str, run_id: str) -> Dict[str, Any]:
+    PROJECTS.delete_run(_owner(request), project_id, run_id)
+    _audit(request, "saved_run_deleted", f"run={run_id} project={project_id}")
+    return {"deleted": True}
+
+
+@app.get("/api/projects/{project_id}/runs/{run_id}/download/{fmt}")
+def api_download_saved_run(request: Request, project_id: str, run_id: str, fmt: str) -> Response:
+    owner = _owner(request)
+    saved = PROJECTS.load_run(owner, project_id, run_id)
+
+    def dataset() -> Dict[str, Any]:
+        ds = PROJECTS.load_dataset(owner, project_id, saved["saved_dataset_id"])
+        with _rate_limited(request, AUTH.upload_limiter, "upload"):
+            parsed = parse_uploaded_file(
+                ds["filename"], ds["raw"], sheet_name=ds["sheet_name"], docx_mode=ds["docx_mode"] or "auto"
+            )
+        if not parsed["valid"]:
+            raise HTTPException(status_code=409, detail="The saved file could not be read again.")
+        return {"filename": ds["filename"], "raw": ds["raw"], "extension": parsed["extension"], "df": parsed["dataframe"]}
+
+    def model() -> Optional[Dict[str, Any]]:
+        data = PROJECTS.load_model(owner, project_id, run_id)
+        return {"model": data, "info": saved["model_info"]} if data is not None else None
+
+    return _export_run(
+        fmt,
+        saved["result"],
+        saved["dataset_meta"],
+        output_csv=lambda: PROJECTS.load_output_csv(owner, project_id, run_id),
+        model=model,
+        dataset=dataset,
+    )
+
+
+@app.post("/api/projects/{project_id}/datasets/{dataset_id}/open")
+def api_open_saved_dataset(request: Request, project_id: str, dataset_id: str) -> Dict[str, Any]:
+    """Load a saved file into the workbench again."""
+    ds = PROJECTS.load_dataset(_owner(request), project_id, dataset_id)
+    with _rate_limited(request, AUTH.upload_limiter, "upload"):
+        payload = _ingest_bytes(
+            _sid(request), ds["filename"], ds["raw"], sheet_name=ds["sheet_name"], docx_mode=ds["docx_mode"] or "auto"
         )
-    if fmt == "python":
-        data = res["python_code"].encode("utf-8")
-        return Response(
-            content=data,
-            media_type="text/x-python; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{base_name}_pipeline.py"'},
-        )
-    raise HTTPException(status_code=400, detail=f"Unsupported export format '{fmt}'.")
+    _audit(request, "saved_dataset_opened", f"dataset={dataset_id} project={project_id}")
+    return payload
 
 
 @app.delete("/api/session/purge")
 def api_purge_session(request: Request) -> Dict[str, Any]:
     """Honor User Right to Immediate Erasure by wiping this session's datasets and model runs.
+
+    Runs saved in projects are kept; those are deleted from the project itself.
 
     Only the caller's own session is erased; other visitors' sessions are untouched.
     """
@@ -645,7 +853,7 @@ def api_purge_session(request: Request) -> Dict[str, Any]:
         "purged": True,
         "datasets_removed": removed["datasets"],
         "runs_removed": removed["runs"],
-        "message": "All of your uploaded datasets and model outputs have been permanently erased from server memory.",
+        "message": "Your uploaded datasets and unsaved results were erased from server memory. Saved projects are kept.",
     }
 
 
@@ -1006,6 +1214,7 @@ def api_delete_own_account(request: Request, req: DeleteAccountRequest, backgrou
         )
     for ws in ended:
         STORE.purge(ws)
+    PROJECTS.delete_owner(user["uid"])
     _audit(request, "account_deleted", "by its owner")
     if user["email"] and user["email_verified"] and email_enabled():
         background.add_task(
@@ -1021,7 +1230,7 @@ def api_delete_own_account(request: Request, req: DeleteAccountRequest, backgrou
 # ---------------------------------------------------------------------------
 
 def _admin_user_payload(u: Dict[str, Any]) -> Dict[str, Any]:
-    public = {k: v for k, v in u.items() if k != "auth_epoch"}
+    public = {k: v for k, v in u.items() if k not in ("auth_epoch", "uid")}
     return {**public, "active_sessions": AUTH.active_session_count(u["username"])}
 
 
@@ -1092,10 +1301,12 @@ def api_admin_delete_user(request: Request, username: str) -> Dict[str, Any]:
     admin = _require_admin(request)
     if username.strip().lower() == admin["username"]:
         raise HTTPException(status_code=400, detail="Delete your own account from your profile page.")
+    account = AUTH.get_user(username)
     try:
         _end_workspaces(AUTH.delete_user(username))
     except AuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    PROJECTS.delete_owner(account["uid"])
     _audit(request, "account_deleted", f"account={username}")
     return {"deleted": True}
 

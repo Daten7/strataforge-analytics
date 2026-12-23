@@ -25,8 +25,12 @@ A research-grounded, leakage-guarded data science platform where users upload lo
   - **Data Cascade Audit** (*Sambasivan et al., ACM CHI 2021*) — Data Readiness Score (0–100), missingness, zero-variance, duplicate, and ID column checks.
   - **Leakage Guard Engine** (*Kapoor & Narayanan, Patterns 2023*) — Train-only preprocessing pipelines, chronological time-series splits, target-leakage alerts, and Leakage Audits.
   - **Automated Transparency** — Standardized **Model Cards** (*Mitchell et al., FAT\* 2019*) and **Dataset Datasheets** (*Gebru et al., CACM 2021*).
-  - **Zero Vendor Lock-In** — Download output `.csv`, Executive `.html` report, `.json` metrics, `.md` Model Card, reproducible `.py` pipeline code, and a **Reproducibility Bundle** (`.zip`: the script plus the exact data it reads, pinned library versions, expected metrics and checksums).
+  - **Zero Vendor Lock-In** — Download output `.csv`, Executive `.html` report, `.json` metrics, `.md` Model Card, reproducible `.py` pipeline code, the same code as a Jupyter notebook (`.ipynb`), the trained model with a scoring script, and a **Reproducibility Bundle** (`.zip`: the script plus the exact data it reads, pinned library versions, expected metrics and checksums).
   - **Accounts & Audit Log** — Sign-in required; anyone can create an account and start right away, administrators can disable or delete any account, and sign-ins, uploads, model runs and account changes are recorded.
+- **Projects, Comparison & Tuning**
+  - Save runs to named projects and return to them later; nothing is kept unless you save it.
+  - Compare up to five runs side by side; the best score is marked only when the runs share the same data, target and test rows.
+  - Tune regression and classification settings by random search, cross-validated on the training rows only.
 - **Onboarding, Plain-Language Docs & Legal Governance**
   - Interactive 4-step First-Visit Quick Guide.
   - Simple & Advanced plain-language Documentation.
@@ -60,7 +64,8 @@ FastAPI Server (app/main.py, served by Uvicorn via run.py)
   ├── Exporters also build the Reproducibility Bundle (.zip)
   ├── Accounts (app/auth.py)                 → Self-managed accounts (SQLite, scrypt hashes), sign-in throttling, reset codes, audit log
   ├── Email (app/mailer.py)                  → Optional SMTP: reset codes, address confirmation, security notices
-  └── Session Store (app/session_store.py)   → Per-sign-in datasets & runs in RAM (idle expiry; instant Purge Data; erased at sign-out)
+  ├── Session Store (app/session_store.py)   → Per-sign-in datasets & runs in RAM (idle expiry; instant Purge Data; erased at sign-out)
+  └── Project Store (app/projects.py)        → Runs people chose to save (SQLite + files), kept until they delete them
 ```
 
 ## Prerequisites
@@ -312,6 +317,7 @@ StrataForge requires signing in. Anyone can **create their own account** from th
     PORT=8080 python run.py
     ```
 - **Session & Memory Limits:** Optional environment variables tune sign-ins and the in-memory store: `STRATAFORGE_SESSION_TTL_MINUTES` (idle minutes before you are signed out and your data erased, default `120`), `STRATAFORGE_SESSION_MAX_HOURS` (sign-in lifetime even when active, default `12`), `STRATAFORGE_MAX_DATASETS` / `STRATAFORGE_MAX_RUNS` (kept per session, default `10` / `50`), `STRATAFORGE_MAX_SESSIONS` (default `100`), and `STRATAFORGE_MAX_STORE_MB` (total memory budget, default `2048`; least recently used data is evicted first).
+- **Saved Projects:** Stored in `data/projects` (move it with `STRATAFORGE_PROJECTS_DIR`). Each account may save 500 MB (`STRATAFORGE_MAX_PROJECT_MB`), and all accounts together 10 GB (`STRATAFORGE_MAX_ALL_PROJECTS_MB`). Back this folder up together with the accounts database: projects belong to an account's internal id, so neither is useful without the other.
 - **Abuse & Resource Limits:** Each account may run 20 models and make 20 uploads per minute, with at most 2 model runs in progress (`STRATAFORGE_RUNS_PER_MINUTE`, `STRATAFORGE_UPLOADS_PER_MINUTE`, `STRATAFORGE_CONCURRENT_RUNS_PER_USER`), and hold 5 simultaneous sign-ins (`STRATAFORGE_MAX_SIGNINS_PER_USER`; the oldest is signed out). Uploads may unpack to at most 300 MB (`STRATAFORGE_MAX_UNPACKED_MB`) and 30 million cells (`STRATAFORGE_MAX_CELLS`); PDFs are limited to 1,000 pages (`STRATAFORGE_MAX_PDF_PAGES`) and `.py` scripts to 5 MB.
 - **HTTPS & Reverse Proxies:** When the app is served over HTTPS by a reverse proxy, set `STRATAFORGE_SECURE_COOKIES=1` so the sign-in cookie is only ever sent over HTTPS. The proxy must pass the original `Host` (or `X-Forwarded-Host`) header, or browsers' sign-in and upload requests are refused as cross-site. Sign-in throttling uses the client address from `X-Forwarded-For` when the proxy runs on the same machine; for a proxy elsewhere, set uvicorn's `FORWARDED_ALLOW_IPS` to its address.
 - **Cross-Origin Access:** The bundled UI needs no CORS. To let a web app on another origin call the API, list its origins in `STRATAFORGE_CORS_ORIGINS` (comma-separated).
@@ -343,8 +349,8 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 | `GET` | `/api/account` | Your profile |
 | `POST` | `/api/account/username`, `/api/account/email` | Change your username (`new_username`) or email (`email`, empty to remove); both need `current_password` |
 | `POST` | `/api/account/email/confirm` | Confirm a new email with its `code` |
-| `POST` | `/api/account/delete` | Delete your own account (`current_password`) |
-| `POST` | `/api/auth/logout` | Sign out and erase the session's in-memory data |
+| `POST` | `/api/account/delete` | Delete your own account and its saved projects (`current_password`) |
+| `POST` | `/api/auth/logout` | Sign out and erase the session's unsaved data |
 | `GET` | `/api/auth/me` | The signed-in account |
 | `POST` | `/api/auth/change-password` | Change your password (`current_password`, `new_password`) |
 | `GET` | `/api/meta` | Platform brand metadata, supported/blocked formats, and built-in sample catalog |
@@ -354,14 +360,21 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 | `POST` | `/api/datasets/{dataset_id}/reparse` | Switch Excel sheet, SQLite table, or Word `.docx` table/text extraction mode |
 | `POST` | `/api/samples/{sample_id}` | Load and validate one of the 7 built-in sample datasets |
 | `POST` | `/api/validate-model` | Evaluate per-model Data Contract compatibility and Leakage Guard alerts |
-| `POST` | `/api/run` | Execute a validated model and return metrics, charts, Model Card, Leakage Audit, and Python code |
+| `POST` | `/api/run` | Execute a validated model and return metrics, charts, Model Card, Leakage Audit, and Python code (`tune_trials`: 1–50 to tune the settings first) |
+| `GET` | `/api/runs`, `/api/runs/{run_id}` | This sign-in's unsaved runs, or one of them |
 | `GET` | `/api/datasets/{dataset_id}/table.csv` | The parsed (or, for documents, extracted) table exactly as the models see it |
-| `GET` | `/api/runs/{run_id}/download/{fmt}` | Export run outputs (`fmt`: `csv`, `html`, `json`, `modelcard`, `python`, or `bundle` for the reproducibility `.zip`) |
-| `DELETE` | `/api/session/purge` | Immediately erase the caller's in-memory datasets and model runs (Right to Erasure) |
+| `GET` | `/api/runs/{run_id}/download/{fmt}` | Export run outputs (`fmt`: `csv`, `html`, `json`, `modelcard`, `python`, `notebook`, `model` for the trained model, or `bundle` for the reproducibility `.zip`) |
+| `GET`, `POST` | `/api/projects` | List your projects, or create one (`name`) |
+| `GET`, `POST`, `DELETE` | `/api/projects/{project_id}` | A project with its runs; rename it (`name`); delete it with everything in it |
+| `POST` | `/api/projects/{project_id}/runs` | Save a run of this sign-in (`run_id`, optional `note`) |
+| `GET`, `DELETE` | `/api/projects/{project_id}/runs/{run_id}` | A saved run's full results; delete it |
+| `GET` | `/api/projects/{project_id}/runs/{run_id}/download/{fmt}` | The same exports as above, for a saved run |
+| `POST` | `/api/projects/{project_id}/datasets/{dataset_id}/open` | Load a saved data file into the Workbench again |
+| `DELETE` | `/api/session/purge` | Immediately erase the caller's in-memory datasets and unsaved runs (Right to Erasure); saved projects are kept |
 | `GET`, `POST`, `DELETE` | `/api/admin/users…` | Administrators: list, create, reset password, enable/disable, change role, delete accounts |
 | `GET` | `/api/admin/audit` | Administrators: recent audit events (`limit`, `username`) |
 
-Every endpoint except `/api/health`, `/api/auth/login`, `/api/auth/register`, `/api/auth/forgot-password` and `/api/auth/reset-password` requires signing in. Datasets and runs belong to the sign-in that created them. API clients sign in first and then resend the `sf_session` cookie, for example:
+Every endpoint except `/api/health`, `/api/auth/login`, `/api/auth/register`, `/api/auth/forgot-password` and `/api/auth/reset-password` requires signing in. Unsaved datasets and runs belong to the sign-in that created them; projects belong to the account. API clients sign in first and then resend the `sf_session` cookie, for example:
 
 ```python
 import requests
@@ -397,7 +410,9 @@ Or invoke `pytest` directly from the virtual environment without activating:
 
 ## Security, Privacy & Known Limitations
 
-- **Ephemeral, Per-Sign-In Storage:** Datasets and model runs live strictly in server RAM, kept separately for each sign-in. One person cannot read, download, or purge another's data. Data is erased via **Purge Data** (`DELETE /api/session/purge`, which affects only your own data), when you sign out, after 2 hours of inactivity, or on server restart. Total memory use is capped (see *Session & Memory Limits* above).
+- **Ephemeral Unless Saved:** Datasets and model runs live in server RAM only, kept separately for each sign-in. One person cannot read, download, or purge another's data. Data is erased via **Purge Data** (`DELETE /api/session/purge`, which affects only your own data), when you sign out, after 2 hours of inactivity, or on server restart. Total memory use is capped (see *Session & Memory Limits* above).
+- **Saved Projects:** Saving a run writes its data file, results, output table and trained model to the server's disk, readable only by its owner through the app. The files are **not encrypted by StrataForge**, so whoever runs the server can read them; use disk encryption for sensitive data. They are erased when the owner deletes the run or project, or when the account is deleted.
+- **Trained Models:** Downloaded models are `joblib` files, which can run code when loaded. The server only writes them and never loads one. Only open model files from people you trust.
 - **File-Size Limit:** Uploads are capped at **50 MB per file** (enforced both during upload buffering and Layer-1 validation).
 - **Safe Script Inspection:** `.py` files are parsed exclusively via Python's static `ast` module — arbitrary code is never executed, and `.pkl`/`.pickle`/executable uploads are rejected upfront.
 - **Network Binding:** `run.py` defaults to `HOST=127.0.0.1`, so only your own machine can reach it. Setting `HOST=0.0.0.0` exposes it to your network, and the server prints a warning on startup when you do.
@@ -408,13 +423,13 @@ Or invoke `pytest` directly from the virtual environment without activating:
 - **Dependencies:** Minimum versions in `requirements.txt` exclude releases with published vulnerabilities in the libraries that handle untrusted input (`pypdf`, `python-multipart`, `starlette`, `pyarrow`, `lightgbm`). Re-check periodically with `pip install pip-audit && pip-audit -r requirements.txt`.
 - **Audit Log:** Sign-ins (including failures), uploads (file name and size), model runs, purges and account changes are recorded with account, time and address, so misuse can be traced. File contents are never logged. Administrators can review it under **Admin** or with `python manage_users.py audit`.
 - **Exposing It Beyond Your Machine:** Passwords travel with each sign-in, so serve the app over **HTTPS** (a reverse proxy such as Caddy or nginx) whenever it is reachable from other machines, and set `STRATAFORGE_SECURE_COOKIES=1`.
-- **Reproducibility Bundle:** For every run you can download a `.zip` holding `pipeline.py`, the exact data it reads, `requirements.txt` pinned to the library versions the platform used, `expected_results.json` and `SHA256SUMS`. Tabular files are included byte-for-byte. For `.docx`, `.pdf` and `.py` sources the script reads the table StrataForge extracted, so it is included as `extracted_table.csv` (with the original document alongside), and the script runs with no manual steps. The bundle is built from data still in memory, so download it before purging or signing out.
+- **Reproducibility Bundle:** For every run you can download a `.zip` holding `pipeline.py`, the exact data it reads, `requirements.txt` pinned to the library versions the platform used, `expected_results.json` and `SHA256SUMS`. Tabular files are included byte-for-byte. For `.docx`, `.pdf` and `.py` sources the script reads the table StrataForge extracted, so it is included as `extracted_table.csv` (with the original document alongside), and the script runs with no manual steps. For unsaved runs it is built from data still in memory, so download it before purging or signing out.
 - **Forecast Intervals:** All 95% forecast intervals are genuine prediction intervals. ARIMA and SARIMA use statsmodels' analytic intervals; Holt-Winters simulates 1,000 future paths from the fitted model; Lag-Feature ML refits from up to 8 past forecast origins and sizes each step's interval from the errors actually observed at that step (Student-t multiplier). The method used is shown with every forecast.
 
 ## Documentation & Project Structure
 
 - **[`docs/LITERATURE_REVIEW_AND_GOVERNANCE.md`](docs/LITERATURE_REVIEW_AND_GOVERNANCE.md)** — Peer-reviewed literature foundation (Data Cascades, Leakage Guard, Schema Validation, Model Cards, Datasheets) and legal/regulatory governance rationale.
-- **In-App Documentation & Governance** — Once running at `http://localhost:8000`, open the **Documentation**, **Model Taxonomy**, and **Terms & Rights** tabs in the web interface for interactive plain-language guides.
+- **In-App Documentation & Governance** — Once running at `http://localhost:8000`, open the **Docs**, **Models**, and **Terms & Rights** tabs in the web interface for interactive plain-language guides.
 
 ```text
 strataforge-analytics/

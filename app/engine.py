@@ -342,6 +342,212 @@ def resolve_params(model_meta: Dict[str, Any], user_params: Dict[str, Any]) -> D
     return resolved
 
 
+def _make_regressor(model_id: str, params: Dict[str, Any], n_train: int) -> Any:
+    """The untrained estimator of a regression model. Mirrored by codegen.REGRESSORS."""
+    if model_id == "linear_regression":
+        est = LinearRegression()
+    elif model_id == "ridge_regression":
+        est = Ridge(alpha=params["alpha"])
+    elif model_id == "lasso_regression":
+        est = Lasso(alpha=params["alpha"], max_iter=5000)
+    elif model_id == "elasticnet_regression":
+        est = ElasticNet(alpha=params["alpha"], l1_ratio=params["l1_ratio"], max_iter=5000)
+    elif model_id == "polynomial_regression":
+        est = Pipeline([
+            ("poly", PolynomialFeatures(degree=params["degree"], include_bias=False)),
+            ("ridge", Ridge(alpha=params["alpha"])),
+        ])
+    elif model_id == "decision_tree_regressor":
+        est = DecisionTreeRegressor(max_depth=params["max_depth"], random_state=42)
+    elif model_id == "random_forest_regressor":
+        md = params["max_depth"] or None
+        est = RandomForestRegressor(n_estimators=params["n_estimators"], max_depth=md, random_state=42, n_jobs=-1)
+    elif model_id == "xgboost_regressor":
+        est = XGBRegressor(
+            n_estimators=params["n_estimators"],
+            learning_rate=params["learning_rate"],
+            max_depth=params["max_depth"],
+            random_state=42,
+            verbosity=0,
+        )
+    elif model_id == "lightgbm_regressor":
+        est = LGBMRegressor(
+            n_estimators=params["n_estimators"],
+            learning_rate=params["learning_rate"],
+            random_state=42,
+            verbose=-1,
+        )
+    elif model_id == "svr_regressor":
+        est = SVR(C=params["C"])
+    elif model_id == "knn_regressor":
+        k = min(params["n_neighbors"], max(1, n_train - 1))
+        est = KNeighborsRegressor(n_neighbors=k)
+    elif model_id == "mlp_regressor":
+        hu = params["hidden_units"]
+        est = MLPRegressor(hidden_layer_sizes=(hu, max(8, hu // 2)), max_iter=params["max_iter"], random_state=42)
+    elif model_id == "poisson_regressor":
+        est = PoissonRegressor(alpha=params["alpha"], max_iter=1000)
+    else:
+        raise ValueError(f"Unsupported regression model {model_id}")
+    return est
+
+
+def _make_classifier(model_id: str, params: Dict[str, Any], n_train: int, y_train: np.ndarray) -> Any:
+    """The untrained estimator of a classification model. Mirrored by codegen.CLASSIFIERS."""
+    if model_id == "logistic_regression":
+        est = LogisticRegression(max_iter=1000, random_state=42, **_logreg_strength(params["C"]))
+    elif model_id == "lda_classifier":
+        est = LinearDiscriminantAnalysis()
+    elif model_id == "gaussian_nb":
+        est = GaussianNB()
+    elif model_id == "multinomial_nb":
+        est = MultinomialNB(alpha=params["alpha"])
+    elif model_id == "decision_tree_classifier":
+        est = DecisionTreeClassifier(max_depth=params["max_depth"], random_state=42)
+    elif model_id == "random_forest_classifier":
+        md = params["max_depth"] or None
+        est = RandomForestClassifier(n_estimators=params["n_estimators"], max_depth=md, random_state=42, n_jobs=-1)
+    elif model_id == "extra_trees_classifier":
+        est = ExtraTreesClassifier(n_estimators=params["n_estimators"], random_state=42, n_jobs=-1)
+    elif model_id == "xgboost_classifier":
+        est = XGBClassifier(
+            n_estimators=params["n_estimators"],
+            learning_rate=params["learning_rate"],
+            max_depth=params["max_depth"],
+            random_state=42,
+            eval_metric="logloss",
+            verbosity=0,
+        )
+    elif model_id == "lightgbm_classifier":
+        est = LGBMClassifier(
+            n_estimators=params["n_estimators"],
+            learning_rate=params["learning_rate"],
+            random_state=42,
+            verbose=-1,
+        )
+    elif model_id == "svm_classifier":
+        est = _svm_classifier(params["C"], y_train)
+    elif model_id == "knn_classifier":
+        k = min(params["n_neighbors"], max(1, n_train - 1))
+        est = KNeighborsClassifier(n_neighbors=k)
+    elif model_id == "mlp_classifier":
+        hu = params["hidden_units"]
+        est = MLPClassifier(hidden_layer_sizes=(hu, max(8, hu // 2)), max_iter=params["max_iter"], random_state=42)
+    else:
+        raise ValueError(f"Unsupported classification model {model_id}")
+    return est
+
+
+# ---------------------------------------------------------------------------
+# Hyperparameter search
+# ---------------------------------------------------------------------------
+
+TUNE_MAX_TRIALS = 50
+TUNE_SECONDS = 45.0
+# Strengths and rates matter by order of magnitude, so they are drawn on a log scale
+_LOG_SCALE_PARAMS = {"alpha", "C", "learning_rate"}
+# Not searched: the split must stay fixed, and more epochs only cost time
+_NOT_TUNED_PARAMS = {"test_size", "max_iter"}
+
+
+def tunable_params(model_meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The catalog parameters a search varies (empty: the model cannot be tuned)."""
+    if model_meta["category"] not in ("regression", "classification"):
+        return []
+    return [p for p in model_meta.get("params", []) if p["type"] in ("int", "float") and p["name"] not in _NOT_TUNED_PARAMS]
+
+
+def _draw_param(spec: Dict[str, Any], rng: np.random.Generator) -> Any:
+    lo, hi = spec["min"], spec["max"]
+    if spec["type"] == "int":
+        return int(lo + spec["step"] * rng.integers(0, (hi - lo) // spec["step"] + 1))
+    if spec["name"] in _LOG_SCALE_PARAMS:
+        low = max(lo, hi / 1e5)
+        value = math.exp(rng.uniform(math.log(low), math.log(hi)))
+    else:
+        value = rng.uniform(lo, hi)
+    return min(hi, max(lo, float(f"{value:.4g}")))
+
+
+def _tune(
+    model_meta: Dict[str, Any], params: Dict[str, Any], X_train: pd.DataFrame, y_train: Any, trials: int
+) -> Dict[str, Any]:
+    """Random search with cross-validation on the training rows only.
+
+    The first trial is always the settings the user entered, so the outcome is never
+    worse than those in cross-validation. Stops early after TUNE_SECONDS.
+    """
+    model_id = model_meta["id"]
+    specs = tunable_params(model_meta)
+    if not specs:
+        raise ValueError(f"{model_meta['name']} has no settings to tune.")
+    regression = model_meta["category"] == "regression"
+    if regression:
+        folds = min(5, max(2, len(X_train) // 5))
+        cv: Any = KFold(n_splits=folds, shuffle=True, random_state=42)
+        scoring, metric = "r2", "CV R²"
+    else:
+        folds = min(5, max(2, int(pd.Series(y_train).value_counts().min())))
+        cv = StratifiedKFold(n_splits=folds, shuffle=True, random_state=42)
+        scoring, metric = "f1_weighted", "CV F1"
+    fold_rows = len(X_train) - math.ceil(len(X_train) / folds)
+
+    def score(candidate: Dict[str, Any]) -> Optional[float]:
+        if regression:
+            est = _make_regressor(model_id, candidate, fold_rows)
+        elif model_id == "svm_classifier":
+            # The probability calibration around the SVM does not affect which C is best
+            est = SVC(C=candidate["C"], random_state=42)
+        else:
+            est = _make_classifier(model_id, candidate, fold_rows, y_train)
+        pre, _, _ = _build_preprocessor(X_train, non_negative_scale=model_id == "multinomial_nb")
+        pipe = Pipeline([("pre", pre), ("model", est)])
+        value = float(np.mean(cross_val_score(pipe, X_train, y_train, cv=cv, scoring=scoring, error_score=np.nan)))
+        return value if math.isfinite(value) else None
+
+    rng = np.random.default_rng(42)
+    deadline = time.perf_counter() + TUNE_SECONDS
+    tried: List[Tuple[Dict[str, Any], Optional[float]]] = []
+    seen = set()
+    candidate = dict(params)
+    stopped_early = False
+    for _ in range(trials * 10):  # small search spaces repeat themselves; give up after a while
+        key = tuple(candidate[sp["name"]] for sp in specs)
+        if key not in seen:
+            seen.add(key)
+            try:
+                tried.append((candidate, score(candidate)))
+            except ValueError:  # every fold failed, e.g. a class missing from a fold
+                tried.append((candidate, None))
+            if len(tried) >= trials:
+                break
+            if time.perf_counter() > deadline:
+                stopped_early = True
+                break
+        candidate = {**params, **{sp["name"]: _draw_param(sp, rng) for sp in specs}}
+
+    scored = [t for t in tried if t[1] is not None]
+    if not scored:
+        raise ValueError("Tuning needs more rows: cross-validation failed for every setting (often a class with too few rows).")
+    best_params, best_score = max(scored, key=lambda t: t[1])  # the earliest wins a tie
+    ranked = sorted(scored, key=lambda t: -t[1])
+    return {
+        "metric": metric,
+        "folds": folds,
+        "trials": len(tried),
+        "trials_requested": trials,
+        "stopped_early": stopped_early,
+        "initial_score": _clean_num(tried[0][1]) if tried[0][1] is not None else None,
+        "best_score": _clean_num(best_score),
+        "best_params": best_params,
+        "tuned": [sp["name"] for sp in specs],
+        "leaderboard": [
+            {"rank": i + 1, metric: _clean_num(sc), **{sp["label"]: c[sp["name"]] for sp in specs}}
+            for i, (c, sc) in enumerate(ranked)
+        ],
+    }
+
+
 def run_model(
     df: pd.DataFrame,
     filename: str,
@@ -350,11 +556,17 @@ def run_model(
     config: Optional[Dict[str, Any]] = None,
     params: Optional[Dict[str, Any]] = None,
     source: Optional[Dict[str, Any]] = None,
+    tune_trials: int = 0,
+    artifacts: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], pd.DataFrame]:
     """Validate and execute any of the 62 models, returning (result_dict, output_dataframe).
 
     ``source`` describes how the dataset was read (extension, sheet/table, read
     options) so the generated Python script can reload it the same way.
+
+    ``tune_trials`` > 0 first searches for better hyperparameters (regression and
+    classification models). ``artifacts``, if given, receives the fitted pipeline of
+    supervised models so it can be offered for download.
     """
     t0 = time.perf_counter()
     cfg = dict(config or {})
@@ -384,6 +596,9 @@ def run_model(
     interpretation = ""
     out_df = df.copy()
     leakage_steps: List[str] = []
+    tuning: Optional[Dict[str, Any]] = None
+    if tune_trials and not tunable_params(model_meta):
+        raise ValueError(f"{model_meta['name']} has no settings to tune.")
 
     # =========================================================================
     # 1. REGRESSION
@@ -397,59 +612,19 @@ def run_model(
         test_size = float(resolved_params.get("test_size", 0.2))
         X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, random_state=42)
 
+        if tune_trials:
+            tuning = _tune(model_meta, resolved_params, X_train, y_train, tune_trials)
+            resolved_params = tuning["best_params"]
         pre, _, _ = _build_preprocessor(X_train, scale_numeric=True)
 
-        if model_id == "linear_regression":
-            est = LinearRegression()
-        elif model_id == "ridge_regression":
-            est = Ridge(alpha=resolved_params["alpha"])
-        elif model_id == "lasso_regression":
-            est = Lasso(alpha=resolved_params["alpha"], max_iter=5000)
-        elif model_id == "elasticnet_regression":
-            est = ElasticNet(alpha=resolved_params["alpha"], l1_ratio=resolved_params["l1_ratio"], max_iter=5000)
-        elif model_id == "polynomial_regression":
-            est = Pipeline([
-                ("poly", PolynomialFeatures(degree=resolved_params["degree"], include_bias=False)),
-                ("ridge", Ridge(alpha=resolved_params["alpha"])),
-            ])
-        elif model_id == "decision_tree_regressor":
-            est = DecisionTreeRegressor(max_depth=resolved_params["max_depth"], random_state=42)
-        elif model_id == "random_forest_regressor":
-            md = resolved_params["max_depth"] or None
-            est = RandomForestRegressor(n_estimators=resolved_params["n_estimators"], max_depth=md, random_state=42, n_jobs=-1)
-        elif model_id == "xgboost_regressor":
-            est = XGBRegressor(
-                n_estimators=resolved_params["n_estimators"],
-                learning_rate=resolved_params["learning_rate"],
-                max_depth=resolved_params["max_depth"],
-                random_state=42,
-                verbosity=0,
-            )
-        elif model_id == "lightgbm_regressor":
-            est = LGBMRegressor(
-                n_estimators=resolved_params["n_estimators"],
-                learning_rate=resolved_params["learning_rate"],
-                random_state=42,
-                verbose=-1,
-            )
-        elif model_id == "svr_regressor":
-            est = SVR(C=resolved_params["C"])
-        elif model_id == "knn_regressor":
-            k = min(resolved_params["n_neighbors"], max(1, len(X_train) - 1))
-            est = KNeighborsRegressor(n_neighbors=k)
-        elif model_id == "mlp_regressor":
-            hu = resolved_params["hidden_units"]
-            est = MLPRegressor(hidden_layer_sizes=(hu, max(8, hu // 2)), max_iter=resolved_params["max_iter"], random_state=42)
-        elif model_id == "poisson_regressor":
-            est = PoissonRegressor(alpha=resolved_params["alpha"], max_iter=1000)
-        else:
-            raise ValueError(f"Unsupported regression model {model_id}")
-
+        est = _make_regressor(model_id, resolved_params, len(X_train))
         pipe = Pipeline([("pre", pre), ("model", est)])
         pipe.fit(X_train, y_train)
         y_pred_test = pipe.predict(X_test)
         y_pred_train = pipe.predict(X_train)
         y_pred_all = pipe.predict(X)
+        if artifacts is not None:
+            artifacts.update(pipeline=pipe, features=fcols, target=tcol, sample=X, classes=None)
 
         rmse = float(np.sqrt(mean_squared_error(y_test, y_pred_test)))
         mae = float(mean_absolute_error(y_test, y_pred_test))
@@ -533,55 +708,19 @@ def run_model(
         strat = y if pd.Series(y).value_counts().min() >= 2 else None
         X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=test_size, random_state=42, stratify=strat)
 
+        if tune_trials:
+            tuning = _tune(model_meta, resolved_params, X_train, y_train, tune_trials)
+            resolved_params = tuning["best_params"]
         non_neg = model_id == "multinomial_nb"
         pre, _, _ = _build_preprocessor(X_train, scale_numeric=not non_neg, non_negative_scale=non_neg)
 
-        if model_id == "logistic_regression":
-            est = LogisticRegression(max_iter=1000, random_state=42, **_logreg_strength(resolved_params["C"]))
-        elif model_id == "lda_classifier":
-            est = LinearDiscriminantAnalysis()
-        elif model_id == "gaussian_nb":
-            est = GaussianNB()
-        elif model_id == "multinomial_nb":
-            est = MultinomialNB(alpha=resolved_params["alpha"])
-        elif model_id == "decision_tree_classifier":
-            est = DecisionTreeClassifier(max_depth=resolved_params["max_depth"], random_state=42)
-        elif model_id == "random_forest_classifier":
-            md = resolved_params["max_depth"] or None
-            est = RandomForestClassifier(n_estimators=resolved_params["n_estimators"], max_depth=md, random_state=42, n_jobs=-1)
-        elif model_id == "extra_trees_classifier":
-            est = ExtraTreesClassifier(n_estimators=resolved_params["n_estimators"], random_state=42, n_jobs=-1)
-        elif model_id == "xgboost_classifier":
-            est = XGBClassifier(
-                n_estimators=resolved_params["n_estimators"],
-                learning_rate=resolved_params["learning_rate"],
-                max_depth=resolved_params["max_depth"],
-                random_state=42,
-                eval_metric="logloss",
-                verbosity=0,
-            )
-        elif model_id == "lightgbm_classifier":
-            est = LGBMClassifier(
-                n_estimators=resolved_params["n_estimators"],
-                learning_rate=resolved_params["learning_rate"],
-                random_state=42,
-                verbose=-1,
-            )
-        elif model_id == "svm_classifier":
-            est = _svm_classifier(resolved_params["C"], y_train)
-        elif model_id == "knn_classifier":
-            k = min(resolved_params["n_neighbors"], max(1, len(X_train) - 1))
-            est = KNeighborsClassifier(n_neighbors=k)
-        elif model_id == "mlp_classifier":
-            hu = resolved_params["hidden_units"]
-            est = MLPClassifier(hidden_layer_sizes=(hu, max(8, hu // 2)), max_iter=resolved_params["max_iter"], random_state=42)
-        else:
-            raise ValueError(f"Unsupported classification model {model_id}")
-
+        est = _make_classifier(model_id, resolved_params, len(X_train), y_train)
         pipe = Pipeline([("pre", pre), ("model", est)])
         pipe.fit(X_train, y_train)
         y_pred = pipe.predict(X_test)
         y_pred_all = pipe.predict(X)
+        if artifacts is not None:
+            artifacts.update(pipeline=pipe, features=fcols, target=tcol, sample=X, classes=class_names)
 
         acc = float(accuracy_score(y_test, y_pred))
         f1 = float(f1_score(y_test, y_pred, average="weighted", zero_division=0))
@@ -1817,10 +1956,34 @@ def run_model(
             ]
             interpretation = f"AutoML Arena benchmarked 7 classifiers via {cv_n}-fold Stratified CV. Winner: {best_name} (Test Accuracy = {round(metrics['Winner Test Accuracy']*100, 1)}%, F1 = {metrics['Winner Test F1']})."
 
+        if artifacts is not None:
+            artifacts.update(
+                pipeline=best_pipe,
+                features=fcols,
+                target=tcol,
+                sample=X,
+                classes=class_names if model_id != "automl_regression" else None,
+            )
         leakage_steps = [
             f"All 7 candidate pipelines fitted preprocessors independently inside each CV fold (zero cross-fold leakage).",
             "Final holdout test partition remained completely untouched during CV model selection.",
         ]
+
+    if tuning:
+        before, after = tuning["initial_score"], tuning["best_score"]
+        interpretation += f" Tuning tried {tuning['trials']} settings{' before the time limit' if tuning['stopped_early'] else ''}"
+        if before is None:
+            interpretation += f"; the best reached {tuning['metric']} {after}."
+        elif after > before:
+            interpretation += f" and raised {tuning['metric']} from {before} to {after}."
+        else:
+            interpretation += f" and found none better than yours ({tuning['metric']} {before})."
+        leakage_steps.append(
+            f"Hyperparameters chosen by {tuning['folds']}-fold cross-validation on the training rows only; "
+            "the test rows were scored once, afterwards."
+        )
+        rows = tuning["leaderboard"]
+        tables.append({"title": f"Hyperparameter Search ({tuning['folds']}-Fold CV)", "columns": list(rows[0]), "rows": rows})
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
 
@@ -1841,6 +2004,9 @@ def run_model(
         interpretation=interpretation,
     )
 
+    if tuning:
+        model_card["hyperparameter_tuning"] = {k: v for k, v in tuning.items() if k != "leaderboard"}
+
     python_code = generate_python_code(model_id, filename, cfg, resolved_params, profile, source)
 
     result_payload = {
@@ -1851,6 +2017,7 @@ def run_model(
         "execution_time_ms": elapsed_ms,
         "config_used": cfg,
         "params_used": resolved_params,
+        "tuning": {k: v for k, v in tuning.items() if k != "leaderboard"} if tuning else None,
         "metrics": metrics,
         "interpretation": interpretation,
         "feature_importance": feature_importance,

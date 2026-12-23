@@ -433,7 +433,9 @@ class AuthManager:
                             -- even ones held by another process
                             auth_epoch INTEGER NOT NULL DEFAULT 0,
                             email TEXT,
-                            email_verified INTEGER NOT NULL DEFAULT 0
+                            email_verified INTEGER NOT NULL DEFAULT 0,
+                            -- permanent id: usernames can change and be reused
+                            uid TEXT
                         );
                         CREATE TABLE IF NOT EXISTS email_codes (
                             username TEXT NOT NULL,
@@ -460,6 +462,9 @@ class AuthManager:
                         conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
                     if "email_verified" not in columns:
                         conn.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0")
+                    if "uid" not in columns:
+                        conn.execute("ALTER TABLE users ADD COLUMN uid TEXT")
+                    conn.execute("UPDATE users SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL")
                     # Only a confirmed address belongs to an account; anyone can type an
                     # address they do not own, so unconfirmed ones must not block its owner
                     conn.execute(
@@ -487,6 +492,7 @@ class AuthManager:
             "created_by": row["created_by"],
             "last_login_at": row["last_login_at"],
             "auth_epoch": row["auth_epoch"],
+            "uid": row["uid"],
             "email": row["email"],
             "email_verified": bool(row["email_verified"]),
         }
@@ -530,9 +536,9 @@ class AuthManager:
         try:
             with self._db() as conn:
                 conn.execute(
-                    "INSERT INTO users (username, password_hash, role, active, must_change_password, created_at, created_by)"
-                    " VALUES (?, ?, ?, 1, ?, ?, ?)",
-                    (name, pw_hash, role, int(must_change_password), _now_iso(), created_by),
+                    "INSERT INTO users (username, password_hash, role, active, must_change_password, created_at, created_by, uid)"
+                    " VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+                    (name, pw_hash, role, int(must_change_password), _now_iso(), created_by, secrets.token_hex(16)),
                 )
         except sqlite3.IntegrityError:
             raise AuthError(f"An account named '{name}' already exists.")

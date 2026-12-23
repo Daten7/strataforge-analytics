@@ -21,6 +21,7 @@ import os
 os.environ.setdefault("STRATAFORGE_AUTH_DB", os.path.join(tempfile.mkdtemp(prefix="sf_auth_"), "auth.db"))
 # The suite runs far more models per minute than a person would; per-account rate
 # limits are exercised by their own tests below
+os.environ.setdefault("STRATAFORGE_PROJECTS_DIR", tempfile.mkdtemp(prefix="sf_projects_"))
 os.environ.setdefault("STRATAFORGE_RUNS_PER_MINUTE", "100000")
 os.environ.setdefault("STRATAFORGE_UPLOADS_PER_MINUTE", "100000")
 os.environ.setdefault("STRATAFORGE_CONCURRENT_RUNS_PER_USER", "100")

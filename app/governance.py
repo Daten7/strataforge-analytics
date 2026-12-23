@@ -78,7 +78,9 @@ GOVERNANCE_CONTENT: Dict[str, Any] = {
                     "heading": "Right to Immediate Erasure",
                     "body": (
                         "You may permanently delete any uploaded dataset and its derived session results immediately using "
-                        "the one-click 'Purge Data' control in the workspace. Signing out also erases them."
+                        "the one-click 'Purge Data' control in the workspace. Signing out also erases them. Runs you choose to "
+                        "save in a project are kept on the server, with their data file, until you delete the run, the "
+                        "project or your account."
                     ),
                 },
             ],

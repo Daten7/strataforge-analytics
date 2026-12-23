@@ -24,6 +24,7 @@ import argparse
 import sys
 
 from app.auth import AuthError, AuthManager, generate_password
+from app.projects import ProjectStore
 
 
 def _read_password() -> str:
@@ -95,9 +96,11 @@ def main(argv=None) -> int:
             auth.audit("role_changed", username=args.username.lower(), detail=f"via manage_users.py role={args.role}")
             print(f"Account '{args.username.lower()}' is now {args.role}.")
         elif args.command == "delete":
+            account = auth.get_user(args.username)
             auth.delete_user(args.username)
+            ProjectStore().delete_owner(account["uid"])
             auth.audit("account_deleted", username=args.username.lower(), detail="via manage_users.py")
-            print(f"Account '{args.username.lower()}' deleted.")
+            print(f"Account '{args.username.lower()}' deleted, with its saved projects.")
         elif args.command == "audit":
             for e in reversed(auth.audit_events(limit=args.limit, username=args.user)):
                 print(f"{e['at']}  {e['event']:<20} {e['username'] or '-':<20} {e['address'] or '-':<16} {e['detail'] or ''}")

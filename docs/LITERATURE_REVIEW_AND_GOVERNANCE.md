@@ -54,7 +54,7 @@ Authoritative regulatory frameworks and industry standards confirm that a data s
 
 ### Essential Governance Clauses Included in Our Platform
 1. **User Data & Output Ownership**: Users retain 100% ownership and intellectual property rights over uploaded datasets, trained outputs, predictions, and exported code.
-2. **Ephemeral Processing & Right to Erasure**: Datasets are processed strictly for the active session, never used to train external models, and can be permanently purged with a single click.
+2. **Ephemeral Processing & Right to Erasure**: Datasets are kept only for the active session unless the user saves a run to a project, are never used to train external models, and can be permanently deleted by the user at any time.
 3. **User Responsibilities (Controller Duty & PII Screening)**: Users warrant they have lawful authority to analyze uploaded data and should avoid uploading unredacted sensitive PII. Technically reinforced by our **Automated PII & Sensitive Column Scanner**.
 4. **Acceptable Use Policy (AUP)**: Prohibits malicious file uploads (e.g., executable payloads, pickle deserialization exploits), unlawful surveillance, and prohibited AI practices.
 5. **Statistical & AI Decision-Support Disclaimer**: Clarifies that model outputs are probabilistic analytical aids, not guaranteed predictions, and require qualified human review before high-stakes medical, legal, financial, or safety-critical decisions.
