@@ -20,7 +20,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
@@ -138,7 +138,7 @@ class SessionStore:
         with self._lock:
             sess = self._touch(sid, create=True)
             sess.runs[run_id] = entry
-            sess.sizes[run_id] = estimate_bytes(entry.get("out_df"))
+            sess.sizes[run_id] = estimate_bytes(entry.get("out_df"), (entry.get("model") or {}).get("model"))
             while len(sess.runs) > self.max_runs:
                 self._drop(sess, next(iter(sess.runs)))
             self._enforce_memory_budget(protect=run_id)
@@ -149,6 +149,12 @@ class SessionStore:
             if sess is None or run_id not in sess.runs:
                 return None
             return sess.runs[run_id]
+
+    def list_runs(self, sid: str) -> List[Dict[str, Any]]:
+        """This session's runs, newest first."""
+        with self._lock:
+            sess = self._touch(sid, create=False)
+            return list(reversed(sess.runs.values())) if sess else []
 
     def purge(self, sid: str) -> Dict[str, int]:
         """Erase everything stored for one session; other sessions are untouched."""

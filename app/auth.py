@@ -14,6 +14,10 @@ Design:
     same generic message whether or not the account exists.
   * Sign-in sessions are random tokens held server-side (HttpOnly cookie) with an
     idle timeout and an absolute lifetime; the token is rotated on password change.
+  * People manage their own account: username, email, password and deletion, each
+    confirmed with the current password. An email address counts only once it has been
+    confirmed with a mailed code; it can then be used to sign in and to reset a
+    forgotten password. Mailed codes are random, stored hashed, single-use and expire.
   * Security-relevant events (sign-ins, uploads, model runs, account changes) are
     written to an audit log administrators can review. Data contents are never logged.
 
@@ -80,7 +84,16 @@ ADDRESS_MAX_FAILURES = 30
 
 AUDIT_MAX_ROWS = 50_000
 
-GENERIC_LOGIN_ERROR = "Invalid username or password."
+GENERIC_LOGIN_ERROR = "Invalid username, email or password."
+
+# Mailed codes: 10 characters from a 31-letter alphabet without look-alikes (~49 bits)
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ2345679"
+CODE_LENGTH = 10
+CODE_TTL_SECONDS = 15 * 60
+CODE_MAX_ATTEMPTS = 10
+GENERIC_CODE_ERROR = "That code is not valid or has expired. Request a new one."
+
+EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
 
 
 def _env_int(name: str, default: int) -> int:
@@ -174,6 +187,19 @@ def check_username(username: str) -> str:
     return name
 
 
+def check_email(email: Any) -> str:
+    address = str(email or "").strip().lower()
+    if len(address) > 254 or not EMAIL_RE.match(address):
+        raise AuthError("Enter a valid email address, such as name@example.com.")
+    return address
+
+
+def _hash_code(code: Any) -> str:
+    # People may type a code in lowercase or with spaces or a dash
+    clean = re.sub(r"[\s-]", "", str(code or "")[:64]).upper()
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()
+
+
 def generate_password() -> str:
     """A random password that meets the policy (about 128 bits)."""
     return secrets.token_urlsafe(16)
@@ -213,10 +239,17 @@ class LoginThrottle:
             if excess >= 0:
                 delay = min(30 * (2 ** excess), USERNAME_MAX_DELAY_SECONDS)
                 wait = max(wait, user_q[-1] + delay - now)
-            addr_q = self._recent(self._by_addr, address, now)
-            if len(addr_q) >= ADDRESS_MAX_FAILURES:
-                wait = max(wait, addr_q[0] + FAILURE_WINDOW_SECONDS - now)
+            wait = max(wait, self._address_wait(address, now))
             return int(wait + 0.999) if wait > 0 else 0
+
+    def _address_wait(self, address: str, now: float) -> float:
+        q = self._recent(self._by_addr, address, now)
+        return q[0] + FAILURE_WINDOW_SECONDS - now if len(q) >= ADDRESS_MAX_FAILURES else 0.0
+
+    def address_retry_after(self, address: str) -> int:
+        with self._lock:
+            wait = self._address_wait(address, time.monotonic())
+        return int(wait + 0.999) if wait > 0 else 0
 
     def record_failure(self, username: str, address: str) -> None:
         now = time.monotonic()
@@ -228,16 +261,24 @@ class LoginThrottle:
                 while len(table) > self._max_keys:
                     table.popitem(last=False)
 
+    def record_address_failure(self, address: str) -> None:
+        """A failure that must not count against any account (e.g. a wrong reset code)."""
+        with self._lock:
+            self._by_addr.setdefault(address, deque()).append(time.monotonic())
+            self._by_addr.move_to_end(address)
+            while len(self._by_addr) > self._max_keys:
+                self._by_addr.popitem(last=False)
+
     def record_success(self, username: str) -> None:
         with self._lock:
             self._by_user.pop(username, None)
 
 
-class SignupLimiter:
-    """Caps how many accounts one client address can create per hour."""
+class HourlyLimiter:
+    """Caps how often one key (a client address or an account) may do something per hour."""
 
-    def __init__(self, per_hour: Optional[int] = None, max_keys: int = 10_000) -> None:
-        self.per_hour = per_hour or _env_int("STRATAFORGE_SIGNUPS_PER_HOUR", 5)
+    def __init__(self, per_hour: int, max_keys: int = 10_000) -> None:
+        self.per_hour = per_hour
         self._by_addr: "OrderedDict[str, Deque[float]]" = OrderedDict()
         self._max_keys = max_keys
         self._lock = threading.Lock()
@@ -295,6 +336,12 @@ class RateLimiter:
                     self._active.pop(old, None)
             return 0
 
+    def rename(self, old: str, new: str) -> None:
+        """Carry the recent count over when an account is renamed, so renaming cannot reset it."""
+        with self._lock:
+            if old in self._hits:
+                self._hits[new] = self._hits.pop(old)
+
     def release(self, key: str) -> None:
         with self._lock:
             n = self._active.get(key, 0) - 1
@@ -332,7 +379,10 @@ class AuthManager:
         self.idle_seconds = idle_seconds or _env_int("STRATAFORGE_SESSION_TTL_MINUTES", 120) * 60
         self.max_age_seconds = max_age_seconds or _env_int("STRATAFORGE_SESSION_MAX_HOURS", 12) * 3600
         self.throttle = LoginThrottle()
-        self.signups = SignupLimiter()
+        self.signups = HourlyLimiter(_env_int("STRATAFORGE_SIGNUPS_PER_HOUR", 5))
+        self.reset_requests = HourlyLimiter(20)  # "forgot password" requests per address
+        self.mailed_codes = HourlyLimiter(5)  # messages with a code per receiving mailbox
+        self.code_requests = HourlyLimiter(10)  # confirmation messages one account may trigger
         self.max_signins_per_user = _env_int("STRATAFORGE_MAX_SIGNINS_PER_USER", 5)
         self.run_limiter = RateLimiter(
             _env_int("STRATAFORGE_RUNS_PER_MINUTE", 20), _env_int("STRATAFORGE_CONCURRENT_RUNS_PER_USER", 2)
@@ -381,7 +431,20 @@ class AuthManager:
                             last_login_at TEXT,
                             -- bumped on password change: older sign-ins stop working,
                             -- even ones held by another process
-                            auth_epoch INTEGER NOT NULL DEFAULT 0
+                            auth_epoch INTEGER NOT NULL DEFAULT 0,
+                            email TEXT,
+                            email_verified INTEGER NOT NULL DEFAULT 0,
+                            -- permanent id: usernames can change and be reused
+                            uid TEXT
+                        );
+                        CREATE TABLE IF NOT EXISTS email_codes (
+                            username TEXT NOT NULL,
+                            purpose TEXT NOT NULL CHECK (purpose IN ('reset', 'verify')),
+                            code_hash TEXT NOT NULL,
+                            email TEXT NOT NULL,
+                            expires_at REAL NOT NULL,
+                            attempts INTEGER NOT NULL DEFAULT 0,
+                            PRIMARY KEY (username, purpose)
                         );
                         CREATE TABLE IF NOT EXISTS audit_log (
                             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -392,6 +455,20 @@ class AuthManager:
                             detail TEXT
                         );
                         """
+                    )
+                    # Databases created before accounts had email addresses
+                    columns = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
+                    if "email" not in columns:
+                        conn.execute("ALTER TABLE users ADD COLUMN email TEXT")
+                    if "email_verified" not in columns:
+                        conn.execute("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 0")
+                    if "uid" not in columns:
+                        conn.execute("ALTER TABLE users ADD COLUMN uid TEXT")
+                    conn.execute("UPDATE users SET uid = lower(hex(randomblob(16))) WHERE uid IS NULL")
+                    # Only a confirmed address belongs to an account; anyone can type an
+                    # address they do not own, so unconfirmed ones must not block its owner
+                    conn.execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS users_verified_email ON users (email) WHERE email_verified = 1"
                     )
             finally:
                 conn.close()
@@ -415,6 +492,9 @@ class AuthManager:
             "created_by": row["created_by"],
             "last_login_at": row["last_login_at"],
             "auth_epoch": row["auth_epoch"],
+            "uid": row["uid"],
+            "email": row["email"],
+            "email_verified": bool(row["email_verified"]),
         }
 
     def user_count(self) -> int:
@@ -424,6 +504,15 @@ class AuthManager:
     def get_user(self, username: str) -> Optional[Dict[str, Any]]:
         with self._db() as conn:
             row = conn.execute("SELECT * FROM users WHERE username = ?", (normalize_username(username),)).fetchone()
+        return self._public(row) if row else None
+
+    def find_account(self, identifier: Any) -> Optional[Dict[str, Any]]:
+        """Look an account up by username or by confirmed email address."""
+        text = normalize_username(identifier)[:254]
+        if "@" not in text:
+            return self.get_user(text)
+        with self._db() as conn:
+            row = conn.execute("SELECT * FROM users WHERE email = ? AND email_verified = 1", (text,)).fetchone()
         return self._public(row) if row else None
 
     def list_users(self) -> List[Dict[str, Any]]:
@@ -447,9 +536,9 @@ class AuthManager:
         try:
             with self._db() as conn:
                 conn.execute(
-                    "INSERT INTO users (username, password_hash, role, active, must_change_password, created_at, created_by)"
-                    " VALUES (?, ?, ?, 1, ?, ?, ?)",
-                    (name, pw_hash, role, int(must_change_password), _now_iso(), created_by),
+                    "INSERT INTO users (username, password_hash, role, active, must_change_password, created_at, created_by, uid)"
+                    " VALUES (?, ?, ?, 1, ?, ?, ?, ?)",
+                    (name, pw_hash, role, int(must_change_password), _now_iso(), created_by, secrets.token_hex(16)),
                 )
         except sqlite3.IntegrityError:
             raise AuthError(f"An account named '{name}' already exists.")
@@ -481,6 +570,7 @@ class AuthManager:
                 " WHERE username = ?",
                 (hash_password(password), int(must_change_password), row["username"]),
             )
+            conn.execute("DELETE FROM email_codes WHERE username = ? AND purpose = 'reset'", (row["username"],))
             epoch = conn.execute("SELECT auth_epoch FROM users WHERE username = ?", (row["username"],)).fetchone()[0]
         with self._lock:
             kept = self._sessions.get(keep_token or "")
@@ -511,7 +601,122 @@ class AuthManager:
             if row["role"] == "admin" and self._active_admins_other_than(conn, row["username"]) == 0:
                 raise AuthError("This is the only active administrator; it cannot be deleted.")
             conn.execute("DELETE FROM users WHERE username = ?", (row["username"],))
+            conn.execute("DELETE FROM email_codes WHERE username = ?", (row["username"],))
         return self.end_sessions_for(row["username"])
+
+    # -- profile: username, email and mailed codes ------------------------------
+
+    def rename_user(self, username: str, new_username: str) -> str:
+        """Change a username; the account's sign-ins, data and limits carry over."""
+        new = check_username(new_username)
+        # Held throughout, so no request sees the new name in the database but the old one here
+        with self._lock:
+            try:
+                with self._db() as conn:
+                    old = self._require(conn, username)["username"]
+                    if new == old:
+                        raise AuthError("That is already your username.")
+                    conn.execute("UPDATE users SET username = ? WHERE username = ?", (new, old))
+                    conn.execute("DELETE FROM email_codes WHERE username = ?", (new,))
+                    conn.execute("UPDATE email_codes SET username = ? WHERE username = ?", (new, old))
+            except sqlite3.IntegrityError:
+                raise AuthError(f"An account named '{new}' already exists.")
+            for entry in self._sessions.values():
+                if entry.username == old:
+                    entry.username = new
+        self.run_limiter.rename(old, new)
+        self.upload_limiter.rename(old, new)
+        return new
+
+    def set_unverified_email(self, username: str, email: Optional[str]) -> None:
+        """Store an address without confirmation (or remove it with None). It cannot be
+        used to sign in or to reset the password until confirmed."""
+        address = check_email(email) if email else None
+        with self._db() as conn:
+            row = self._require(conn, username)
+            conn.execute(
+                "UPDATE users SET email = ?, email_verified = 0 WHERE username = ?", (address, row["username"])
+            )
+            conn.execute("DELETE FROM email_codes WHERE username = ?", (row["username"],))
+
+    def create_code(self, username: str, purpose: str, email: str) -> str:
+        """Create a single-use code to mail to ``email``; replaces any earlier one."""
+        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LENGTH))
+        now = time.time()
+        with self._db() as conn:
+            row = self._require(conn, username)
+            conn.execute("DELETE FROM email_codes WHERE expires_at < ?", (now,))
+            conn.execute(
+                "INSERT OR REPLACE INTO email_codes (username, purpose, code_hash, email, expires_at) VALUES (?, ?, ?, ?, ?)",
+                (row["username"], purpose, _hash_code(code), email, now + CODE_TTL_SECONDS),
+            )
+        return f"{code[:5]}-{code[5:]}"
+
+    def pending_email(self, username: str) -> Optional[str]:
+        """The address waiting for its confirmation code, if any."""
+        with self._db() as conn:
+            row = conn.execute(
+                "SELECT email FROM email_codes WHERE username = ? AND purpose = 'verify' AND expires_at >= ?",
+                (normalize_username(username), time.time()),
+            ).fetchone()
+        return row["email"] if row else None
+
+    def _check_code(self, username: str, purpose: str, code: Any) -> str:
+        """Returns the address the code was mailed to. The code stays valid until consumed."""
+        name = normalize_username(username)
+        with self._db() as conn:
+            # Count the attempt first, so parallel guesses cannot exceed the limit
+            conn.execute(
+                "UPDATE email_codes SET attempts = attempts + 1 WHERE username = ? AND purpose = ?", (name, purpose)
+            )
+            row = conn.execute(
+                "SELECT * FROM email_codes WHERE username = ? AND purpose = ?", (name, purpose)
+            ).fetchone()
+        if (
+            row is None
+            or row["expires_at"] < time.time()
+            or row["attempts"] > CODE_MAX_ATTEMPTS
+            or not hmac.compare_digest(row["code_hash"], _hash_code(code))
+        ):
+            raise AuthError(GENERIC_CODE_ERROR)
+        return row["email"]
+
+    def _consume_code(self, conn: sqlite3.Connection, username: str, purpose: str, code: Any) -> None:
+        """Delete the code inside the transaction that acts on it, so it works only once."""
+        used = conn.execute(
+            "DELETE FROM email_codes WHERE username = ? AND purpose = ? AND code_hash = ?",
+            (username, purpose, _hash_code(code)),
+        )
+        if used.rowcount != 1:
+            raise AuthError(GENERIC_CODE_ERROR)
+
+    def confirm_email(self, username: str, code: Any) -> str:
+        """Confirm the pending address with the mailed code. Returns the address."""
+        email = self._check_code(username, "verify", code)
+        name = normalize_username(username)
+        try:
+            with self._db() as conn:
+                self._consume_code(conn, name, "verify", code)
+                conn.execute("UPDATE users SET email = ?, email_verified = 1 WHERE username = ?", (email, name))
+                # A reset code mailed to the previous address must not outlive it
+                conn.execute("DELETE FROM email_codes WHERE username = ? AND purpose = 'reset'", (name,))
+        except sqlite3.IntegrityError:
+            raise AuthError(GENERIC_CODE_ERROR)
+        return email
+
+    def reset_password_with_code(self, identifier: Any, code: Any, password: str) -> Tuple[Dict[str, Any], List[str]]:
+        """Set a new password with a mailed code. Returns (user, ended workspaces)."""
+        user = self.find_account(identifier)
+        if user is None or not user["active"]:
+            raise AuthError(GENERIC_CODE_ERROR)
+        name = user["username"]
+        self._check_code(name, "reset", code)
+        check_password_policy(password, name)  # a rejected password does not use up the code
+        with self._db() as conn:
+            self._consume_code(conn, name, "reset", code)
+        ended = self.set_password(name, password)
+        self.throttle.record_success(name)
+        return self.get_user(name), ended  # type: ignore[return-value]
 
     # -- sign-in --------------------------------------------------------------
 
@@ -521,7 +726,11 @@ class AuthManager:
         Throttling is applied to any name tried, existing or not, and unknown names
         still cost one hash, so responses do not reveal which accounts exist.
         """
-        name = normalize_username(username)[:64]
+        name = normalize_username(username)[:254]
+        if "@" in name:
+            # Failures count against the account itself, whichever way it is addressed
+            account = self.find_account(name)
+            name = account["username"] if account else name
         password = password if isinstance(password, str) else ""
         wait = self.throttle.retry_after(name, address)
         if wait:
@@ -612,7 +821,10 @@ class AuthManager:
             entry = self._sessions.get(token) if token and _TOKEN_RE.match(token) else None
         if entry is None:
             return None, None, expired
-        user = self.get_user(entry.username)
+        name = entry.username
+        user = self.get_user(name)
+        if user is None and entry.username != name:  # renamed by a parallel request
+            user = self.get_user(entry.username)
         if user is None or not user["active"]:
             expired += self.end_sessions_for(entry.username)
             return None, None, expired

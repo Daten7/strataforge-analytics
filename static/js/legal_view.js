@@ -37,7 +37,7 @@ window.renderGovernanceView = function renderGovernanceView(container, gov) {
     .map(
       (ref) => `
       <tr>
-        <td><strong>${ref.authors}</strong><br /><span style="color:#706f6a">${ref.venue}</span></td>
+        <td><strong>${ref.authors}</strong><br /><span style="color:var(--ink-muted)">${ref.venue}</span></td>
         <td>${ref.title}</td>
         <td>${ref.how_applied}</td>
       </tr>
@@ -58,7 +58,7 @@ window.renderGovernanceView = function renderGovernanceView(container, gov) {
         <h2>5. Peer-Reviewed Literature &amp; Regulatory Grounding</h2>
         <span class="badge badge-pass">Evidence-Based Design</span>
       </div>
-      <p style="font-size:13.5px;color:#4a4a46;margin:0 0 14px;">
+      <p style="font-size:13.5px;color:var(--ink-secondary);margin:0 0 14px;">
         This platform's architecture directly addresses documented failure modes in the data science community identified across ACM CHI, ACM FAT*, CSCW, MLSys, Patterns, Communications of the ACM, the EU AI Act, and NIST AI RMF.
       </p>
       <div class="table-scroll">

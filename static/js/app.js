@@ -15,9 +15,12 @@
     currentConfig: {},
     currentParams: {},
     lastRun: null,
+    lastRunUrl: null, // where the shown run lives: this session, or a saved project
     guideStep: 0,
     user: null,
     appLoaded: false,
+    emailEnabled: false,
+    chartsStale: false,
   };
 
   const GUIDE_STEPS = [
@@ -39,7 +42,7 @@
     {
       title: "4. Inspect Explainability & Download Outputs",
       body: `<p>Every completed run shows plain-English interpretation, crisp charts, feature drivers, a Leakage Audit, and a standardized <strong>Model Card</strong>.</p>
-             <p>Download your results as <strong>.csv</strong>, <strong>.html report</strong>, <strong>.json</strong>, <strong>Model Card (.md)</strong>, <strong>reproducible Python code (.py)</strong>, or a ready-to-run <strong>Reproducibility Bundle (.zip)</strong> with the code and its data. You retain 100% ownership of your data, and can wipe it anytime via <strong>Purge Data</strong> (signing out wipes it too).</p>`,
+             <p>Download your results as <strong>.csv</strong>, <strong>.html report</strong>, <strong>.json</strong>, <strong>Model Card (.md)</strong>, <strong>reproducible Python code (.py)</strong>, a <strong>notebook (.ipynb)</strong>, the <strong>trained model</strong>, or a ready-to-run <strong>Reproducibility Bundle (.zip)</strong> with the code and its data. You retain 100% ownership of your data, and can wipe it anytime via <strong>Purge Data</strong> (signing out wipes it too). To keep a run, use <strong>Save to project</strong>: saved runs stay under <strong>Projects</strong> until you delete them.</p>`,
     },
   ];
 
@@ -53,14 +56,150 @@
       .replace(/"/g, "&quot;");
   }
 
-  function showToast(msg) {
-    const t = $("toast");
-    t.textContent = msg;
-    t.hidden = false;
-    clearTimeout(showToast._timer);
-    showToast._timer = setTimeout(() => {
-      t.hidden = true;
-    }, 3400);
+  // Notifications leave by themselves: 5 s for confirmations, 8 s for problems (which take
+  // longer to read and act on). The clock stops while the pointer or keyboard focus is on
+  // one. Anything that must not be missed (one-time passwords) is shown on the page instead.
+  const TOAST_MS = { success: 5000, error: 8000 };
+  const MAX_TOASTS = 3;
+
+  function closeButton(label, onClick) {
+    const x = document.createElement("button");
+    x.type = "button";
+    x.className = "btn-close";
+    x.setAttribute("aria-label", label);
+    x.textContent = "\u00d7";
+    x.addEventListener("click", onClick);
+    return x;
+  }
+
+  function showToast(msg, kind = "success") {
+    const stack = $("toast-stack");
+    const t = document.createElement("div");
+    t.className = `toast is-${kind}`;
+    t.setAttribute("role", kind === "error" ? "alert" : "status");
+    const text = document.createElement("span");
+    text.className = "toast-text";
+    text.textContent = msg;
+    let timer = null;
+    const dismiss = () => {
+      clearTimeout(timer);
+      t.remove();
+    };
+    const start = () => {
+      clearTimeout(timer);
+      if (!t.matches(":hover") && !t.contains(document.activeElement)) timer = setTimeout(dismiss, TOAST_MS[kind]);
+    };
+    t.append(text, closeButton("Close notification", dismiss));
+    t.addEventListener("mouseenter", () => clearTimeout(timer));
+    t.addEventListener("mouseleave", start);
+    t.addEventListener("focusin", () => clearTimeout(timer));
+    t.addEventListener("focusout", () => setTimeout(start, 0));
+    stack.appendChild(t);
+    while (stack.children.length > MAX_TOASTS) stack.firstElementChild.remove();
+    start();
+  }
+
+  const showError = (msg) => showToast(msg, "error");
+
+  /** A message that stays on the page until it is closed or replaced. */
+  function showNotice(el, msg) {
+    el.textContent = msg;
+    el.append(closeButton("Close message", () => (el.hidden = true)));
+    el.hidden = false;
+  }
+
+  /** Ask before an action that cannot be undone. Resolves to true only if confirmed. */
+  function confirmAction({ title, body, confirmLabel }) {
+    const dlg = $("confirm-modal");
+    $("confirm-title").textContent = title;
+    $("confirm-body").textContent = body;
+    $("btn-confirm-ok").textContent = confirmLabel;
+    return new Promise((resolve) => {
+      let confirmed = false;
+      $("btn-confirm-ok").onclick = () => {
+        confirmed = true;
+        dlg.close();
+      };
+      $("btn-confirm-cancel").onclick = () => dlg.close();
+      dlg.addEventListener("close", () => resolve(confirmed), { once: true }); // also Esc
+      dlg.showModal();
+      $("btn-confirm-cancel").focus();
+    });
+  }
+
+  function closeDialogs() {
+    document.querySelectorAll("dialog[open]").forEach((d) => d.close());
+  }
+
+  // ==================== HEADER ====================
+  function setMenuOpen(open) {
+    $("site-header").classList.toggle("is-menu-open", open);
+    $("btn-menu").setAttribute("aria-expanded", String(open));
+  }
+
+  /** Collapse the header into a menu button whenever its content does not fit on one row. */
+  function fitHeader() {
+    const header = $("site-header");
+    const inner = $("header-inner");
+    if (!inner.clientWidth) return; // not visible yet
+    header.classList.remove("is-compact");
+    const compact = inner.scrollWidth > inner.clientWidth;
+    header.classList.toggle("is-compact", compact);
+    if (!compact) setMenuOpen(false);
+  }
+
+  function renderThemeControls() {
+    const next = window.SFTheme.current() === "dark" ? "light" : "dark";
+    $("btn-theme").setAttribute("aria-label", `Switch to ${next} mode`);
+    $("btn-theme").title = `Switch to ${next} mode`;
+    document.querySelectorAll('input[name="theme"]').forEach((i) => (i.checked = i.value === window.SFTheme.choice()));
+  }
+
+  function bindHeaderEvents() {
+    new ResizeObserver(fitHeader).observe($("header-inner"));
+    if (document.fonts) document.fonts.ready.then(fitHeader);
+    $("btn-menu").addEventListener("click", () => setMenuOpen(!$("site-header").classList.contains("is-menu-open")));
+    $("header-menu").addEventListener("click", (e) => e.target.closest("button") && setMenuOpen(false));
+    document.addEventListener("click", (e) => e.target.closest("#site-header") || setMenuOpen(false));
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && $("site-header").classList.contains("is-menu-open")) {
+        setMenuOpen(false);
+        $("btn-menu").focus();
+      }
+    });
+    $("btn-theme").addEventListener("click", () =>
+      window.SFTheme.set(window.SFTheme.current() === "dark" ? "light" : "dark")
+    );
+    document.querySelectorAll('input[name="theme"]').forEach((i) =>
+      i.addEventListener("change", () => window.SFTheme.set(i.value))
+    );
+    document.addEventListener("themechange", () => {
+      renderThemeControls();
+      drawCharts();
+    });
+    renderThemeControls();
+  }
+
+  function addPasswordToggles() {
+    document.querySelectorAll('input[type="password"]').forEach((input) => {
+      const wrap = document.createElement("span");
+      wrap.className = "password-wrap";
+      input.replaceWith(wrap);
+      wrap.append(input);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "password-toggle";
+      const name = document.querySelector(`label[for="${input.id}"]`).textContent.toLowerCase();
+      const show = (visible) => {
+        input.type = visible ? "text" : "password";
+        btn.textContent = visible ? "Hide" : "Show";
+        btn.setAttribute("aria-label", `${visible ? "Hide" : "Show"} ${name}`);
+      };
+      btn.addEventListener("click", () => show(input.type === "password"));
+      input.closest("form").addEventListener("submit", () => show(false));
+      show(false);
+      wrap.append(btn);
+    });
   }
 
   function setWorkflowStep(activeStep) {
@@ -72,15 +211,36 @@
     }
   }
 
+  const VIEWS = ["workbench", "projects", "catalog", "docs", "legal", "profile", "admin"];
+
   function switchNav(viewName) {
     if (viewName === "admin") loadAdmin();
-    document.querySelectorAll(".nav-tab").forEach((b) => {
-      b.classList.toggle("is-active", b.dataset.nav === viewName);
+    if (viewName === "profile") loadProfile();
+    if (viewName === "projects") window.SFProjects.refresh();
+    document.querySelectorAll(".nav-tab, #btn-account").forEach((b) => {
+      const on = b.dataset.nav === viewName;
+      b.classList.toggle("is-active", on);
+      if (on) b.setAttribute("aria-current", "page");
+      else b.removeAttribute("aria-current");
     });
     document.querySelectorAll(".view-section").forEach((s) => {
       s.classList.toggle("is-active", s.id === `view-${viewName}`);
     });
+    if (viewName === "workbench" && STATE.chartsStale) drawCharts();
     window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  /** Each view has its own address, so Back, Forward, reload and bookmarks work. */
+  function routeFromHash() {
+    const name = window.location.hash.slice(1) || "workbench";
+    if (!STATE.user || !VIEWS.includes(name)) return; // e.g. links inside the documentation
+    if (name === "admin" && STATE.user.role !== "admin") return navigate("workbench");
+    switchNav(name);
+  }
+
+  function navigate(viewName) {
+    if (window.location.hash === `#${viewName}`) switchNav(viewName);
+    else window.location.hash = viewName;
   }
 
   // ==================== FIRST-VISIT QUICK GUIDE ====================
@@ -98,16 +258,16 @@
     STATE.guideStep = 0;
     $("guide-dont-show").checked = localStorage.getItem("ds_hide_guide") === "1";
     renderGuideStep();
-    $("guide-modal").hidden = false;
+    $("guide-modal").showModal();
+    $("btn-guide-next").focus();
   }
 
-  function closeGuide() {
+  function onGuideClosed() {
     if ($("guide-dont-show").checked) {
       localStorage.setItem("ds_hide_guide", "1");
     } else {
       localStorage.removeItem("ds_hide_guide");
     }
-    $("guide-modal").hidden = true;
   }
 
   // ==================== BOOTSTRAP DATA ====================
@@ -123,7 +283,7 @@
         showLogin("Your session has ended. Please sign in again.");
       } else if (resp.status === 403) {
         const body = await resp.clone().json().catch(() => null);
-        if (body && body.code === "password_change_required") showPasswordForm(true);
+        if (body && body.code === "password_change_required") showPasswordForm();
       }
     }
     return resp;
@@ -135,23 +295,95 @@
     el.hidden = !msg;
   }
 
-  function showLogin(message) {
+  const AUTH_FORMS = ["login-form", "register-form", "forgot-form", "reset-form", "password-form"];
+
+  function showAuthForm(formId, focusId) {
+    closeDialogs();
     document.body.classList.add("is-locked");
-    $("password-form").hidden = true;
-    $("register-form").hidden = true;
-    $("login-form").hidden = false;
+    AUTH_FORMS.forEach((id) => ($(id).hidden = id !== formId));
+    setTimeout(() => $(focusId).focus(), 0);
+  }
+
+  function showLogin(message) {
     showAuthError("login-error", message || "");
     $("login-password").value = "";
-    setTimeout(() => ($("login-username").value ? $("login-password") : $("login-username")).focus(), 0);
+    showAuthForm("login-form", $("login-username").value ? "login-password" : "login-username");
   }
 
   function showRegister() {
-    document.body.classList.add("is-locked");
-    $("login-form").hidden = true;
-    $("password-form").hidden = true;
-    $("register-form").hidden = false;
     showAuthError("register-error", "");
-    setTimeout(() => $("reg-username").focus(), 0);
+    showAuthForm("register-form", "reg-username");
+  }
+
+  function showForgot() {
+    showAuthError("forgot-error", "");
+    if (!STATE.emailEnabled) {
+      $("forgot-lead").textContent =
+        "This server is not set up to send email, so it cannot send you a code. Ask an administrator to reset your password.";
+      ["forgot-identifier-group", "btn-forgot", "forgot-have-code"].forEach((id) => ($(id).hidden = true));
+    }
+    $("forgot-identifier").value = $("login-username").value;
+    showAuthForm("forgot-form", "forgot-identifier");
+  }
+
+  function showReset(message) {
+    showAuthError("reset-error", "");
+    $("reset-lead").textContent = message;
+    $("reset-identifier").value = $("forgot-identifier").value;
+    ["reset-code", "reset-new", "reset-confirm"].forEach((id) => ($(id).value = ""));
+    showAuthForm("reset-form", $("reset-identifier").value ? "reset-code" : "reset-identifier");
+  }
+
+  async function postJson(url, body) {
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    return safeJson(resp);
+  }
+
+  /** Submit handling shared by the account forms: block double submits, show errors in place. */
+  function onFormSubmit(formId, errorId, action) {
+    const form = $(formId);
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = form.querySelector('button[type="submit"]');
+      btn.disabled = true;
+      showAuthError(errorId, "");
+      try {
+        await action();
+      } catch (err) {
+        showAuthError(errorId, err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function checkNewPassword(newId, confirmId) {
+    if ($(newId).value.length < 12) throw new Error("The new password must be at least 12 characters long.");
+    if ($(newId).value !== $(confirmId).value) throw new Error("The two new passwords do not match.");
+  }
+
+  async function submitForgot() {
+    const identifier = $("forgot-identifier").value.trim();
+    if (!identifier) throw new Error("Enter your username or email.");
+    const data = await postJson("/api/auth/forgot-password", { identifier });
+    showReset(data.message);
+  }
+
+  async function submitReset() {
+    checkNewPassword("reset-new", "reset-confirm");
+    const data = await postJson("/api/auth/reset-password", {
+      identifier: $("reset-identifier").value.trim(),
+      code: $("reset-code").value,
+      new_password: $("reset-new").value,
+    });
+    ["reset-code", "reset-new", "reset-confirm"].forEach((id) => ($(id).value = ""));
+    $("login-username").value = data.username;
+    showLogin("");
+    showToast("Password changed. Sign in with your new password.");
   }
 
   async function submitRegister(e) {
@@ -166,7 +398,7 @@
       const resp = await fetch("/api/auth/register", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: $("reg-username").value.trim(), password }),
+        body: JSON.stringify({ username: $("reg-username").value.trim(), password, email: $("reg-email").value.trim() }),
       });
       const data = await safeJson(resp);
       ["reg-password", "reg-confirm"].forEach((id) => ($(id).value = ""));
@@ -175,7 +407,11 @@
         return;
       }
       await enterApp(data);
-      showToast(`Welcome, ${data.username}! Your account is ready.`);
+      showToast(
+        data.email_confirmation_sent
+          ? `Welcome, ${data.username}! We emailed you a code: enter it in your profile to confirm your address.`
+          : `Welcome, ${data.username}! Your account is ready.`
+      );
     } catch (err) {
       showAuthError("register-error", err.message);
     } finally {
@@ -183,37 +419,32 @@
     }
   }
 
-  function showPasswordForm(forced) {
-    document.body.classList.add("is-locked");
-    $("login-form").hidden = true;
-    $("register-form").hidden = true;
-    $("password-form").hidden = false;
-    $("password-form").dataset.forced = forced ? "1" : "";
-    $("password-form-title").textContent = forced ? "Choose a new password" : "Change your password";
-    $("password-form-lead").textContent = forced
-      ? "Your password was set by an administrator or generated for you. Choose your own to continue."
-      : "Other devices signed in to this account will be signed out.";
-    $("btn-password-cancel").hidden = forced;
+  /** Shown after signing in with a one-time password; nothing else works until it is changed. */
+  function showPasswordForm() {
     $("pw-username").value = STATE.user ? STATE.user.username : "";
     ["pw-current", "pw-new", "pw-confirm"].forEach((id) => ($(id).value = ""));
     showAuthError("password-error", "");
-    setTimeout(() => $("pw-current").focus(), 0);
+    showAuthForm("password-form", "pw-current");
   }
 
   function renderUserChip() {
     const u = STATE.user;
-    $("user-chip").innerHTML = `${escapeHtml(u.username)}${u.role === "admin" ? '<span class="role-tag">admin</span>' : ""}`;
+    $("user-chip").innerHTML = `<span class="user-name">${escapeHtml(u.username)}</span>${u.role === "admin" ? '<span class="role-tag">admin</span>' : ""}`;
+    ["user-avatar", "profile-avatar"].forEach((id) => ($(id).textContent = u.username[0].toUpperCase()));
     $("nav-admin").hidden = u.role !== "admin";
+    fitHeader();
   }
 
   async function enterApp(user) {
     STATE.user = user;
     if (user.must_change_password) {
-      showPasswordForm(true);
+      showPasswordForm();
       return;
     }
     renderUserChip();
     document.body.classList.remove("is-locked");
+    fitHeader();
+    routeFromHash();
     if (!STATE.appLoaded) {
       STATE.appLoaded = true;
       await loadAppData();
@@ -247,29 +478,28 @@
     }
   }
 
-  async function submitPasswordChange(e) {
-    e.preventDefault();
-    const current = $("pw-current").value;
-    const next = $("pw-new").value;
-    if (next.length < 12) return showAuthError("password-error", "The new password must be at least 12 characters long.");
-    if (next !== $("pw-confirm").value) return showAuthError("password-error", "The two new passwords do not match.");
-    const btn = $("btn-change-password");
-    btn.disabled = true;
-    try {
-      const resp = await fetch("/api/auth/change-password", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ current_password: current, new_password: next }),
-      });
-      const data = await safeJson(resp);
-      ["pw-current", "pw-new", "pw-confirm"].forEach((id) => ($(id).value = ""));
-      await enterApp(data);
-      showToast("Password changed.");
-    } catch (err) {
-      showAuthError("password-error", err.message);
-    } finally {
-      btn.disabled = false;
-    }
+  async function submitPasswordChange() {
+    checkNewPassword("pw-new", "pw-confirm");
+    const data = await postJson("/api/auth/change-password", {
+      current_password: $("pw-current").value,
+      new_password: $("pw-new").value,
+    });
+    ["pw-current", "pw-new", "pw-confirm"].forEach((id) => ($(id).value = ""));
+    await enterApp(data);
+    showToast("Password changed.");
+  }
+
+  async function confirmSignOut() {
+    if (
+      STATE.dataset &&
+      !(await confirmAction({
+        title: "Sign out?",
+        body: "Signing out erases your uploaded data and unsaved results. Save to a project or download anything you want to keep first.",
+        confirmLabel: "Sign out",
+      }))
+    )
+      return;
+    signOut();
   }
 
   async function signOut() {
@@ -285,24 +515,139 @@
     $("register-form").addEventListener("submit", submitRegister);
     $("btn-show-register").addEventListener("click", showRegister);
     $("btn-show-login").addEventListener("click", () => showLogin(""));
-    $("password-form").addEventListener("submit", submitPasswordChange);
+    document.querySelectorAll("[data-show-login]").forEach((b) => b.addEventListener("click", () => showLogin("")));
+    $("btn-show-forgot").addEventListener("click", showForgot);
+    $("btn-have-code").addEventListener("click", () => showReset("Enter the one-time code from the email and choose a new password."));
+    $("btn-reset-again").addEventListener("click", showForgot);
+    onFormSubmit("forgot-form", "forgot-error", submitForgot);
+    onFormSubmit("reset-form", "reset-error", submitReset);
+    onFormSubmit("password-form", "password-error", submitPasswordChange);
     $("btn-password-signout").addEventListener("click", signOut);
-    $("btn-password-cancel").addEventListener("click", () => {
-      if (STATE.user && !STATE.user.must_change_password) document.body.classList.remove("is-locked");
-    });
-    $("btn-logout").addEventListener("click", signOut);
-    $("btn-account").addEventListener("click", () => showPasswordForm(false));
+    $("btn-logout").addEventListener("click", confirmSignOut);
+    onFormSubmit("profile-username-form", "pf-username-error", saveUsername);
+    onFormSubmit("profile-email-form", "pf-email-error", saveEmail);
+    onFormSubmit("profile-code-form", "pf-code-error", confirmEmail);
+    onFormSubmit("profile-password-form", "pf-password-error", changePassword);
+    onFormSubmit("profile-delete-form", "pf-delete-error", deleteAccount);
     $("admin-create-form").addEventListener("submit", createAccount);
     $("btn-admin-refresh").addEventListener("click", loadAdmin);
     $("admin-users-table").addEventListener("click", onAdminAction);
   }
 
+  // ==================== PROFILE ====================
+  function renderProfile(p) {
+    STATE.user = { ...STATE.user, username: p.username, role: p.role };
+    renderUserChip();
+    $("profile-summary").textContent =
+      `${p.username} · ${p.role === "admin" ? "Administrator" : "User"} · Member since ${fmtDate(p.created_at)} · ` +
+      `Signed in on ${p.active_sessions} ${p.active_sessions === 1 ? "device" : "devices"}`;
+    $("pf-username").value = p.username;
+    $("pf-email").value = p.pending_email || p.email || "";
+    $("pf-email-status").innerHTML = !p.email
+      ? ""
+      : p.email_verified
+      ? '<span class="badge badge-pass">Confirmed</span>'
+      : '<span class="badge badge-warn">Not confirmed</span>';
+    $("pf-email-desc").textContent = p.email_verified
+      ? `You can sign in with ${p.email} and use it to reset a forgotten password.`
+      : p.email_enabled
+      ? "Add and confirm an email so you can sign in with it and reset a forgotten password yourself."
+      : "This server is not set up to send email yet, so an address can be saved but not confirmed or used to reset your password.";
+    $("profile-code-form").hidden = !p.pending_email;
+    if (p.pending_email) $("pf-code-hint").textContent = `Sent to ${p.pending_email}. It works for 15 minutes.`;
+    $("btn-save-email").textContent = !p.email_enabled ? "Save email" : p.pending_email ? "Send a new code" : "Send confirmation code";
+  }
+
+  async function loadProfile() {
+    try {
+      renderProfile(await safeJson(await fetch("/api/account")));
+    } catch (err) {
+      if (STATE.user) showError(`Could not load your profile: ${err.message}`);
+    }
+  }
+
+  /** Send a profile change with the password typed in its form, then clear that password. */
+  async function saveProfile(url, body, passwordId) {
+    const data = await postJson(url, { ...body, current_password: $(passwordId).value });
+    $(passwordId).value = "";
+    renderProfile(data);
+    return data;
+  }
+
+  async function saveUsername() {
+    const data = await saveProfile("/api/account/username", { new_username: $("pf-username").value.trim() }, "pf-username-password");
+    showToast(`Your username is now '${data.username}'.`);
+  }
+
+  async function saveEmail() {
+    const email = $("pf-email").value.trim();
+    const data = await saveProfile("/api/account/email", { email }, "pf-email-password");
+    if (data.pending_email) {
+      showToast(`We emailed a code to ${data.pending_email}.`);
+      $("pf-code").focus();
+    } else {
+      showToast(email ? "Email saved." : "Email removed.");
+    }
+  }
+
+  async function confirmEmail() {
+    renderProfile(await postJson("/api/account/email/confirm", { code: $("pf-code").value }));
+    $("pf-code").value = "";
+    showToast("Email confirmed.");
+  }
+
+  async function changePassword() {
+    checkNewPassword("pf-new", "pf-confirm");
+    await postJson("/api/auth/change-password", {
+      current_password: $("pf-current").value,
+      new_password: $("pf-new").value,
+    });
+    ["pf-current", "pf-new", "pf-confirm"].forEach((id) => ($(id).value = ""));
+    showToast("Password changed. Other devices were signed out.");
+    loadProfile();
+  }
+
+  async function deleteAccount() {
+    const current_password = $("pf-delete-password").value;
+    if (!current_password) throw new Error("Enter your current password.");
+    const ok = await confirmAction({
+      title: "Delete your account?",
+      body: `The account '${STATE.user.username}' and all of its data in memory will be erased for good.`,
+      confirmLabel: "Delete my account",
+    });
+    if (!ok) return;
+    await postJson("/api/account/delete", { current_password });
+    window.location.replace("/");
+  }
+
   // ==================== ADMINISTRATION (Users & Audit) ====================
   function showSecret(text, password) {
     const box = $("admin-secret");
-    box.innerHTML = `${escapeHtml(text)} One-time password: <code>${escapeHtml(password)}</code>
-      <br><span class="field-hint">Shown only once. The person must choose their own password at first sign-in.</span>`;
+    box.innerHTML = `<div>${escapeHtml(text)} One-time password: <code>${escapeHtml(password)}</code>
+      <button class="btn btn-secondary btn-sm" type="button">Copy</button>
+      <br><span class="field-hint">Shown only once; it stays here until you close it. The person must choose their own password at first sign-in.</span></div>`;
+    box.querySelector("button").addEventListener("click", async (e) => {
+      try {
+        await navigator.clipboard.writeText(password);
+        e.target.textContent = "Copied";
+      } catch {
+        // Clipboard access needs HTTPS or localhost; select the text so it can be copied by hand
+        window.getSelection().selectAllChildren(box.querySelector("code"));
+      }
+    });
+    box.append(
+      closeButton("Close one-time password", () => {
+        box.hidden = true;
+        box.textContent = "";
+      })
+    );
     box.hidden = false;
+    box.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  function fmtDate(iso) {
+    const d = new Date(iso);
+    return isNaN(d) ? iso : d.toLocaleDateString();
   }
 
   function fmtTime(iso) {
@@ -318,7 +663,7 @@
       const users = (await safeJson(usersRes)).users;
       const events = (await safeJson(auditRes)).events;
       $("admin-users-table").innerHTML =
-        `<thead><tr><th>Username</th><th>Role</th><th>Status</th><th>Last sign-in</th><th>Created</th><th>Signed in</th><th>Actions</th></tr></thead><tbody>` +
+        `<thead><tr><th>Username</th><th>Email</th><th>Role</th><th>Status</th><th>Last sign-in</th><th>Created</th><th>Signed in</th><th>Actions</th></tr></thead><tbody>` +
         users
           .map((u) => {
             const self = u.username === STATE.user.username;
@@ -330,6 +675,7 @@
               : '<span class="badge badge-pass">Active</span>';
             return `<tr>
               <td><strong>${name}</strong>${self ? " (you)" : ""}</td>
+              <td>${u.email ? escapeHtml(u.email) + (u.email_verified ? "" : " (not confirmed)") : "-"}</td>
               <td>${u.role === "admin" ? "Administrator" : "User"}</td>
               <td>${status}</td>
               <td>${escapeHtml(fmtTime(u.last_login_at))}</td>
@@ -356,7 +702,7 @@
           : '<tr><td colspan="5">No events yet.</td></tr>') +
         "</tbody>";
     } catch (err) {
-      showToast(`Could not load accounts: ${err.message}`);
+      showError(`Could not load accounts: ${err.message}`);
     }
   }
 
@@ -373,7 +719,7 @@
       showSecret(`Account '${data.user.username}' created.`, data.temporary_password);
       loadAdmin();
     } catch (err) {
-      showToast(err.message);
+      showError(err.message);
     }
   }
 
@@ -387,18 +733,36 @@
       fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
     try {
       if (action === "reset") {
-        if (!confirm(`Reset the password of '${user}'? They will be signed out and their in-memory data erased.`)) return;
+        const ok = await confirmAction({
+          title: `Reset the password of '${user}'?`,
+          body: "They will be signed out and their in-memory data erased.",
+          confirmLabel: "Reset password",
+        });
+        if (!ok) return;
         const data = await safeJson(await post(`${path}/reset-password`));
         showSecret(`Password of '${user}' reset.`, data.temporary_password);
       } else if (action === "disable" || action === "enable") {
-        if (action === "disable" && !confirm(`Disable '${user}'? They will be signed out at once and cannot sign in until re-enabled.`)) return;
+        if (
+          action === "disable" &&
+          !(await confirmAction({
+            title: `Disable '${user}'?`,
+            body: "They will be signed out at once and cannot sign in until the account is enabled again.",
+            confirmLabel: "Disable account",
+          }))
+        )
+          return;
         await safeJson(await post(`${path}/status`, { active: action === "enable" }));
         showToast(`Account '${user}' ${action}d.`);
       } else if (action === "role") {
         await safeJson(await post(`${path}/role`, { role: btn.dataset.role }));
         showToast(`Account '${user}' is now ${btn.dataset.role === "admin" ? "an administrator" : "a user"}.`);
       } else if (action === "delete") {
-        if (!confirm(`Delete the account '${user}' permanently?`)) return;
+        const ok = await confirmAction({
+          title: `Delete '${user}'?`,
+          body: "The account is deleted for good, with its saved projects and unsaved data. This cannot be undone.",
+          confirmLabel: "Delete account",
+        });
+        if (!ok) return;
         await safeJson(await fetch(path, { method: "DELETE" }));
         showToast(`Account '${user}' deleted.`);
       }
@@ -408,7 +772,7 @@
       }
       loadAdmin();
     } catch (err) {
-      showToast(err.message);
+      showError(err.message);
     }
   }
 
@@ -432,7 +796,7 @@
       setTimeout(() => URL.revokeObjectURL(a.href), 10000);
       return true;
     } catch (err) {
-      showToast(err.message);
+      showError(err.message);
       return false;
     }
   }
@@ -440,12 +804,16 @@
   async function init() {
     bindEvents();
     bindAuthEvents();
+    bindHeaderEvents();
+    addPasswordToggles();
+    window.addEventListener("hashchange", routeFromHash);
     let me = null;
     try {
       const resp = await nativeFetch("/api/auth/me");
       if (resp.ok) me = await resp.json();
       if (me && !me.authenticated) {
         $("signup-prompt").hidden = me.signup_enabled === false;
+        STATE.emailEnabled = me.email_enabled;
         me = null;
       }
     } catch {
@@ -521,7 +889,7 @@
                 <span class="badge badge-muted">${escapeHtml(m.complexity)}</span>
               </div>
               <p>${escapeHtml(m.plain_guide)}</p>
-              <div style="font-size:11.5px;color:#706f6a;font-family:var(--font-mono);">
+              <div style="font-size:11.5px;color:var(--ink-muted);font-family:var(--font-mono);">
                 Min rows: ${m.contract.min_rows || 5}
                 ${m.contract.requires_target ? ` &middot; Target: ${m.contract.target_type}` : " &middot; Unsupervised / No target"}
                 ${m.contract.requires_datetime_col ? " &middot; Date column" : ""}
@@ -570,7 +938,7 @@
       const data = await safeJson(resp);
       handleIngestionResponse(data);
     } catch (err) {
-      status.textContent = `Upload failed: ${err.message}`;
+      showNotice(status, `Upload failed: ${err.message}`);
     }
   }
 
@@ -583,7 +951,7 @@
       const data = await safeJson(resp);
       handleIngestionResponse(data);
     } catch (err) {
-      status.textContent = `Failed to load sample: ${err.message}`;
+      showNotice(status, `Failed to load sample: ${err.message}`);
     }
   }
 
@@ -598,7 +966,7 @@
       const data = await safeJson(resp);
       handleIngestionResponse(data);
     } catch (err) {
-      status.textContent = `Re-parse failed: ${err.message}`;
+      showNotice(status, `Re-parse failed: ${err.message}`);
     }
   }
 
@@ -624,7 +992,7 @@
     } else {
       setWorkflowStep(1);
       $("panel-modeling").hidden = true;
-      showToast(`Validation blocked "${data.filename}" — review the report for exact remediation.`);
+      showToast(`Validation blocked "${data.filename}" — review the report for exact remediation.`, "error");
     }
     $("panel-validation").scrollIntoView({ behavior: "smooth", block: "start" });
   }
@@ -1039,6 +1407,9 @@
       }
       pSec.appendChild(div);
     });
+    $("cfg-tune-section").hidden = !model.tunable;
+    $("tune-on").checked = false;
+    $("tune-options").hidden = true;
 
     await liveValidateSelectedModel();
   }
@@ -1089,7 +1460,8 @@
     const errBox = $("run-error");
     errBox.hidden = true;
     btn.disabled = true;
-    btn.textContent = "Running Leakage-Guarded Pipeline...";
+    const tune_trials = $("tune-on").checked ? Number($("tune-trials").value) : 0;
+    btn.textContent = tune_trials ? "Tuning (up to about a minute)..." : "Running Leakage-Guarded Pipeline...";
 
     try {
       const resp = await fetch("/api/run", {
@@ -1100,22 +1472,51 @@
           model_id: STATE.selectedModelId,
           config: STATE.currentConfig,
           params: STATE.currentParams,
+          tune_trials,
         }),
       });
       const data = await safeJson(resp);
-      STATE.lastRun = data;
       setWorkflowStep(4);
-      renderResults(data);
-      $("panel-results").hidden = false;
-      $("panel-results").scrollIntoView({ behavior: "smooth", block: "start" });
+      showRun(data, `/api/runs/${encodeURIComponent(data.run_id)}`, "");
       showToast(`Completed ${data.model_name} in ${data.execution_time_ms} ms.`);
     } catch (err) {
-      errBox.textContent = err.message;
-      errBox.hidden = false;
+      showNotice(errBox, err.message);
     } finally {
       btn.disabled = false;
       btn.textContent = "Validate & Apply Model";
     }
+  }
+
+  /** Show a run's results in the Workbench. ``savedIn`` is set for runs opened from a project. */
+  function showRun(run, url, savedIn) {
+    STATE.lastRun = run;
+    STATE.lastRunUrl = url;
+    renderResults(run);
+    if (savedIn) $("res-runtime-meta").textContent += ` · ${savedIn}`;
+    $("btn-save-run").hidden = !!savedIn;
+    $("btn-download-model").hidden = !run.has_model;
+    $("panel-results").hidden = false;
+    const reveal = () => $("panel-results").scrollIntoView({ behavior: "smooth", block: "start" });
+    if ($("view-workbench").classList.contains("is-active")) return reveal();
+    window.addEventListener("hashchange", () => setTimeout(reveal, 0), { once: true });
+    navigate("workbench");
+  }
+
+  async function openSavedDataset(url) {
+    const data = await postJson(url);
+    navigate("workbench");
+    handleIngestionResponse(data);
+  }
+
+  /** Draw (or redraw, after a theme change) the charts of the last run. */
+  function drawCharts() {
+    if (!STATE.lastRun) return;
+    // A hidden canvas has no size to draw into: wait until its view is shown again
+    STATE.chartsStale = !$("view-workbench").classList.contains("is-active");
+    if (STATE.chartsStale) return;
+    (STATE.lastRun.charts || []).forEach((chartSpec, idx) => {
+      window.DSCharts.render($(`chart-canvas-${idx}`), chartSpec);
+    });
   }
 
   function renderResults(res) {
@@ -1146,11 +1547,7 @@
       cGrid.appendChild(card);
     });
     // Render after DOM layout
-    requestAnimationFrame(() => {
-      (res.charts || []).forEach((chartSpec, idx) => {
-        window.DSCharts.render($(`chart-canvas-${idx}`), chartSpec);
-      });
-    });
+    requestAnimationFrame(drawCharts);
 
     // Output preview pane
     renderTableInto($("res-pane-output"), res.output_preview.columns, res.output_preview.rows);
@@ -1175,6 +1572,16 @@
         }))
       );
       diagPane.appendChild(tblWrap);
+    }
+    const settings = Object.entries(res.params_used || {});
+    if (settings.length) {
+      const h = document.createElement("h3");
+      h.className = "sub-title";
+      h.style.marginTop = "18px";
+      h.textContent = res.tuning ? "Settings Used (Chosen by Tuning)" : "Settings Used";
+      const wrap = document.createElement("div");
+      renderTableInto(wrap, ["Setting", "Value"], settings.map(([k, v]) => ({ Setting: k, Value: v })));
+      diagPane.append(h, wrap);
     }
     (res.tables || []).forEach((tbl) => {
       const h = document.createElement("h3");
@@ -1221,14 +1628,15 @@
     document.querySelectorAll("[data-nav]").forEach((el) => {
       el.addEventListener("click", (e) => {
         e.preventDefault();
-        switchNav(el.dataset.nav);
+        navigate(el.dataset.nav);
       });
     });
 
     // Guide modal
     $("btn-open-guide").addEventListener("click", openGuide);
     $("btn-footer-guide").addEventListener("click", openGuide);
-    $("btn-close-guide").addEventListener("click", closeGuide);
+    $("guide-modal").addEventListener("close", onGuideClosed); // any way of closing, Esc included
+    $("btn-close-guide").addEventListener("click", () => $("guide-modal").close());
     $("btn-guide-prev").addEventListener("click", () => {
       if (STATE.guideStep > 0) {
         STATE.guideStep--;
@@ -1240,25 +1648,36 @@
         STATE.guideStep++;
         renderGuideStep();
       } else {
-        closeGuide();
+        $("guide-modal").close();
       }
     });
 
     // Session purge (Right to Immediate Erasure)
     $("btn-purge-session").addEventListener("click", async () => {
+      if (
+        STATE.dataset &&
+        !(await confirmAction({
+          title: "Erase your data?",
+          body: "Your uploaded datasets and unsaved results will be erased from server memory. Saved projects are kept.",
+          confirmLabel: "Erase data",
+        }))
+      )
+        return;
       try {
         const resp = await fetch("/api/session/purge", { method: "DELETE" });
         const res = await safeJson(resp);
         STATE.dataset = null;
         STATE.selectedModelId = null;
         STATE.lastRun = null;
+        window.SFProjects.forgetSession();
+        if ($("view-projects").classList.contains("is-active")) window.SFProjects.refresh();
         $("panel-validation").hidden = true;
         $("panel-modeling").hidden = true;
         $("panel-results").hidden = true;
         setWorkflowStep(1);
         showToast(res.message || "Session data erased.");
       } catch (err) {
-        showToast(`Session purge failed: ${err.message}`);
+        showError(`Session purge failed: ${err.message}`);
       }
     });
 
@@ -1331,6 +1750,22 @@
 
     // Run button
     $("btn-run-model").addEventListener("click", executeSelectedModel);
+    $("tune-on").addEventListener("change", (e) => ($("tune-options").hidden = !e.target.checked));
+    $("btn-save-run").addEventListener("click", () =>
+      window.SFProjects.save(STATE.lastRun.run_id).catch((err) => showError(err.message))
+    );
+    window.SFProjects.init({
+      getJson: async (url) => safeJson(await fetch(url)),
+      del: async (url) => safeJson(await fetch(url, { method: "DELETE" })),
+      postJson,
+      onFormSubmit,
+      showAuthError,
+      showToast,
+      showError,
+      confirmAction,
+      showRun,
+      openDataset: openSavedDataset,
+    });
 
     // Results tabs
     document.querySelectorAll("[data-res-tab]").forEach((btn) => {
@@ -1348,8 +1783,8 @@
       const btn = e.target.closest("[data-download]");
       if (!btn || !STATE.lastRun) return;
       const fmt = btn.dataset.download;
-      const url = `/api/runs/${encodeURIComponent(STATE.lastRun.run_id)}/download/${encodeURIComponent(fmt)}`;
-      const label = fmt === "bundle" ? "reproducibility bundle" : `${fmt.toUpperCase()} export`;
+      const url = `${STATE.lastRunUrl}/download/${encodeURIComponent(fmt)}`;
+      const label = { bundle: "reproducibility bundle", model: "trained model" }[fmt] || `${fmt.toUpperCase()} export`;
       downloadFile(url, `${STATE.lastRun.model_id}_${fmt}`).then((ok) => ok && showToast(`Downloaded ${label}.`));
     });
   }
