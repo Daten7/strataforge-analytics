@@ -10,7 +10,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from urllib.parse import urlsplit
 
 import pandas as pd
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -30,7 +30,18 @@ from app.codegen import DOCUMENT_EXTENSIONS, bundle_data_filename, table_schema
 from app.governance import GOVERNANCE_CONTENT
 from app.models_catalog import get_catalog_payload
 from app.samples import SAMPLE_CATALOG, generate_sample_bytes
-from app.auth import AUTH_COOKIE, GENERIC_LOGIN_ERROR, AuthError, AuthManager, generate_password, signup_enabled
+from app.auth import (
+    AUTH_COOKIE,
+    CODE_TTL_SECONDS,
+    GENERIC_CODE_ERROR,
+    GENERIC_LOGIN_ERROR,
+    AuthError,
+    AuthManager,
+    check_email,
+    generate_password,
+    signup_enabled,
+)
+from app.mailer import email_enabled, send_email
 from app.session_store import SessionStore
 from app.validator import (
     BLOCKED_UNSAFE_EXTENSIONS,
@@ -71,7 +82,13 @@ STORE = SessionStore()
 AUTH = AuthManager()
 
 # Reachable without signing in. Everything else under /api/ needs a session.
-PUBLIC_API_PATHS = {"/api/health", "/api/auth/login", "/api/auth/register"}
+PUBLIC_API_PATHS = {
+    "/api/health",
+    "/api/auth/login",
+    "/api/auth/register",
+    "/api/auth/forgot-password",
+    "/api/auth/reset-password",
+}
 # While an account must change its password, only these are allowed
 PASSWORD_CHANGE_PATHS = {"/api/auth/me", "/api/auth/logout", "/api/auth/change-password"}
 UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
@@ -147,7 +164,9 @@ async def authenticate_requests(request: Request, call_next):
                 STORE.purge(ws)
             if user is None and path == "/api/auth/me":
                 # Lets the page ask "am I signed in?" without logging an error
-                response = JSONResponse({"authenticated": False, "signup_enabled": signup_enabled()})
+                response = JSONResponse(
+                    {"authenticated": False, "signup_enabled": signup_enabled(), "email_enabled": email_enabled()}
+                )
             elif user is None:
                 response = JSONResponse({"detail": "Sign in required.", "code": "auth_required"}, status_code=401)
             elif user["must_change_password"] and path not in PASSWORD_CHANGE_PATHS:
@@ -270,6 +289,35 @@ class LoginRequest(BaseModel):
 class RegisterRequest(BaseModel):
     username: str = ""
     password: str = ""
+    email: str = ""
+
+
+class ForgotPasswordRequest(BaseModel):
+    identifier: str = ""
+
+
+class ResetPasswordRequest(BaseModel):
+    identifier: str = ""
+    code: str = ""
+    new_password: str = ""
+
+
+class ChangeUsernameRequest(BaseModel):
+    new_username: str = ""
+    current_password: str = ""
+
+
+class ChangeEmailRequest(BaseModel):
+    email: str = ""
+    current_password: str = ""
+
+
+class ConfirmEmailRequest(BaseModel):
+    code: str = ""
+
+
+class DeleteAccountRequest(BaseModel):
+    current_password: str = ""
 
 
 class ChangePasswordRequest(BaseModel):
@@ -643,7 +691,7 @@ def api_login(request: Request, req: LoginRequest) -> Response:
 
 
 @app.post("/api/auth/register")
-def api_register(request: Request, req: RegisterRequest) -> Response:
+def api_register(request: Request, req: RegisterRequest, background: BackgroundTasks) -> Response:
     """Create your own account and sign in straight away (no approval step).
 
     New accounts are ordinary users; only an administrator can grant admin rights.
@@ -660,10 +708,15 @@ def api_register(request: Request, req: RegisterRequest) -> Response:
             headers={"Retry-After": str(retry_after)},
         )
     try:
+        email = check_email(req.email) if req.email.strip() else None
         user = AUTH.create_user(req.username, req.password, role="user", created_by="self sign-up")
     except AuthError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     AUTH.signups.record(address)
+    if email:
+        AUTH.set_unverified_email(user["username"], email)
+        if email_enabled():
+            background.add_task(_mail_confirmation_code, user["username"], email)
 
     old_workspace = AUTH.end_session(request.cookies.get(AUTH_COOKIE))
     if old_workspace:
@@ -672,7 +725,9 @@ def api_register(request: Request, req: RegisterRequest) -> Response:
     for ws in AUTH.take_ended_workspaces():
         STORE.purge(ws)
     AUTH.audit("account_registered", username=user["username"], address=address)
-    response = JSONResponse(_me_payload(user))
+    response = JSONResponse(
+        {**_me_payload(user), "email_confirmation_sent": bool(email and email_enabled())}, background=background
+    )
     _set_auth_cookie(response, request, token)
     return response
 
@@ -693,20 +748,9 @@ def api_me(request: Request) -> Dict[str, Any]:
 
 
 @app.post("/api/auth/change-password")
-def api_change_password(request: Request, req: ChangePasswordRequest) -> Response:
+def api_change_password(request: Request, req: ChangePasswordRequest, background: BackgroundTasks) -> Response:
     user = _user(request)
-    address = _client_address(request)
-    # Re-check the current password (throttled like a sign-in)
-    checked, retry_after = AUTH.authenticate(user["username"], req.current_password, address)
-    if retry_after:
-        return JSONResponse(
-            {"detail": f"Too many failed attempts. Try again in {retry_after} seconds."},
-            status_code=429,
-            headers={"Retry-After": str(retry_after)},
-        )
-    if checked is None:
-        _audit(request, "password_change_failed")
-        raise HTTPException(status_code=400, detail="The current password is not correct.")
+    _confirm_password(request, req.current_password)
     if req.new_password == req.current_password:
         raise HTTPException(status_code=400, detail="Choose a password different from the current one.")
     token = request.cookies.get(AUTH_COOKIE)
@@ -720,8 +764,255 @@ def api_change_password(request: Request, req: ChangePasswordRequest) -> Respons
         STORE.purge(ws)
     new_token = AUTH.rotate_session(token) or AUTH.start_session(user["username"])
     _audit(request, "password_changed")
-    response = JSONResponse({"changed": True, **_me_payload(AUTH.get_user(user["username"]))})
+    _notify(background, user, "your password was changed", "The password of your account was just changed.")
+    response = JSONResponse(
+        {"changed": True, **_me_payload(AUTH.get_user(user["username"]))}, background=background
+    )
     _set_auth_cookie(response, request, new_token)
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Forgotten password (needs email to be configured, see app/mailer.py)
+# ---------------------------------------------------------------------------
+
+CODE_MINUTES = CODE_TTL_SECONDS // 60
+
+
+def _notify(background: BackgroundTasks, user: Dict[str, Any], subject: str, what: str) -> None:
+    """Tell the owner about a security change, if they have a confirmed address."""
+    if user.get("email") and user.get("email_verified") and email_enabled():
+        background.add_task(
+            send_email,
+            user["email"],
+            subject,
+            f"Hello {user['username']},\n\n{what}\n\n"
+            "If this was not you, reset your password and tell an administrator straight away.\n",
+        )
+
+
+def _mail_reset_code(identifier: str, address: str) -> None:
+    user = AUTH.find_account(identifier)
+    if user is None or not user["active"] or not user["email_verified"]:
+        AUTH.audit("password_reset_requested", username=identifier, address=address, detail="no code sent")
+        return
+    if AUTH.mailed_codes.retry_after(user["email"]):
+        AUTH.audit("password_reset_requested", username=user["username"], address=address, detail="too many codes")
+        return
+    AUTH.mailed_codes.record(user["email"])
+    code = AUTH.create_code(user["username"], "reset", user["email"])
+    sent = send_email(
+        user["email"],
+        "your password reset code",
+        f"Hello {user['username']},\n\nYour one-time password reset code is:\n\n    {code}\n\n"
+        f"Enter it on the sign-in page within {CODE_MINUTES} minutes to choose a new password.\n"
+        "If you did not ask for this, ignore this message; your password has not changed.\n",
+    )
+    AUTH.audit(
+        "password_reset_requested", username=user["username"], address=address, detail="code sent" if sent else "sending failed"
+    )
+
+
+@app.post("/api/auth/forgot-password")
+def api_forgot_password(request: Request, req: ForgotPasswordRequest, background: BackgroundTasks) -> Response:
+    """Mail a one-time code. The answer is the same whether or not the account exists."""
+    if not email_enabled():
+        raise HTTPException(
+            status_code=503, detail="This server cannot send email. Ask an administrator to reset your password."
+        )
+    address = _client_address(request)
+    retry_after = AUTH.reset_requests.retry_after(address)
+    if retry_after:
+        return JSONResponse(
+            {"detail": f"Too many reset requests from your network. Try again in {retry_after} seconds."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+    AUTH.reset_requests.record(address)
+    # Everything that depends on the account happens after the response, so neither
+    # its content nor its timing shows whether the account exists
+    background.add_task(_mail_reset_code, req.identifier.strip()[:254], address)
+    return JSONResponse(
+        {
+            "message": "If that account exists and has a confirmed email address, a one-time code is on its way. "
+            f"It works for {CODE_MINUTES} minutes."
+        },
+        background=background,
+    )
+
+
+@app.post("/api/auth/reset-password")
+def api_reset_password(request: Request, req: ResetPasswordRequest, background: BackgroundTasks) -> Response:
+    address = _client_address(request)
+    # Wrong codes count as failed sign-ins from this address
+    retry_after = AUTH.throttle.address_retry_after(address)
+    if retry_after:
+        return JSONResponse(
+            {"detail": f"Too many failed attempts. Try again in {retry_after} seconds."},
+            status_code=429,
+            headers={"Retry-After": str(retry_after)},
+        )
+    try:
+        user, ended = AUTH.reset_password_with_code(req.identifier, req.code, req.new_password)
+    except AuthError as exc:
+        if str(exc) == GENERIC_CODE_ERROR:
+            AUTH.throttle.record_address_failure(address)
+            AUTH.audit("password_reset_failed", username=req.identifier[:64], address=address)
+        raise HTTPException(status_code=400, detail=str(exc))
+    for ws in ended:
+        STORE.purge(ws)
+    AUTH.audit("password_reset_by_email", username=user["username"], address=address)
+    _notify(background, user, "your password was reset", "The password of your account was just reset with an emailed code.")
+    return JSONResponse({"reset": True, "username": user["username"]}, background=background)
+
+
+# ---------------------------------------------------------------------------
+# Your own profile
+# ---------------------------------------------------------------------------
+
+def _confirm_password(request: Request, password: str) -> None:
+    """Re-check the current password before an account change (throttled like a sign-in)."""
+    checked, retry_after = AUTH.authenticate(_user(request)["username"], password, _client_address(request))
+    if retry_after:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed attempts. Try again in {retry_after} seconds.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    if checked is None:
+        _audit(request, "password_check_failed", request.url.path)
+        raise HTTPException(status_code=400, detail="The current password is not correct.")
+
+
+def _mail_confirmation_code(username: str, email: str) -> bool:
+    AUTH.mailed_codes.record(email)
+    code = AUTH.create_code(username, "verify", email)
+    owner = AUTH.find_account(email)
+    if owner is not None and owner["username"] != username:
+        # Do not tell the requester that the address is in use: everything looks the same
+        # to them, but the code is never mailed. Tell the owner instead.
+        return send_email(
+            email,
+            "someone tried to use your email address",
+            f"Hello {owner['username']},\n\nSomeone tried to add this address to another account. "
+            "It is already confirmed for yours, so nothing was changed.\n",
+        )
+    return send_email(
+        email,
+        "confirm your email address",
+        f"Hello {username},\n\nYour confirmation code is:\n\n    {code}\n\n"
+        f"Enter it on your profile page within {CODE_MINUTES} minutes. If you did not ask for this, ignore this message.\n",
+    )
+
+
+def _profile_payload(username: str) -> Dict[str, Any]:
+    user = AUTH.get_user(username)
+    return {
+        **_me_payload(user),
+        "email": user["email"],
+        "email_verified": user["email_verified"],
+        "pending_email": AUTH.pending_email(username) if email_enabled() else None,
+        "email_enabled": email_enabled(),
+        "created_at": user["created_at"],
+        "last_login_at": user["last_login_at"],
+        "active_sessions": AUTH.active_session_count(username),
+    }
+
+
+@app.get("/api/account")
+def api_account(request: Request) -> Dict[str, Any]:
+    return _profile_payload(_user(request)["username"])
+
+
+@app.post("/api/account/username")
+def api_change_username(request: Request, req: ChangeUsernameRequest, background: BackgroundTasks) -> Dict[str, Any]:
+    user = _user(request)
+    _confirm_password(request, req.current_password)
+    try:
+        new = AUTH.rename_user(user["username"], req.new_username)
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    AUTH.audit(
+        "username_changed", username=new, address=_client_address(request), detail=f"from={user['username']} to={new}"
+    )
+    _notify(background, user, "your username was changed", f"Your username was changed to '{new}'.")
+    return _profile_payload(new)
+
+
+@app.post("/api/account/email")
+def api_change_email(request: Request, req: ChangeEmailRequest, background: BackgroundTasks) -> Dict[str, Any]:
+    """Set, change or (with an empty address) remove the account's email.
+
+    When the server can send email, a new address takes effect once its code is confirmed;
+    the current one keeps working until then.
+    """
+    user = _user(request)
+    name = user["username"]
+    _confirm_password(request, req.current_password)
+    try:
+        email = check_email(req.email) if req.email.strip() else None
+        if email is None or not email_enabled():
+            AUTH.set_unverified_email(name, email)
+            _audit(request, "email_changed" if email else "email_removed")
+            if email != user["email"]:
+                _notify(background, user, "your email address was removed", "This address was removed from your account.")
+            return _profile_payload(name)
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if email == user["email"] and user["email_verified"]:
+        raise HTTPException(status_code=400, detail="That address is already confirmed for your account.")
+    wait = max(AUTH.mailed_codes.retry_after(email), AUTH.code_requests.retry_after(name))
+    if wait:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many codes were requested. Try again in {wait // 60 + 1} minutes.",
+            headers={"Retry-After": str(wait)},
+        )
+    AUTH.code_requests.record(name)
+    if not user["email_verified"]:
+        AUTH.set_unverified_email(name, email)
+    if not _mail_confirmation_code(name, email):
+        raise HTTPException(status_code=502, detail="The confirmation email could not be sent. Try again later.")
+    _audit(request, "email_code_sent")
+    return _profile_payload(name)
+
+
+@app.post("/api/account/email/confirm")
+def api_confirm_email(request: Request, req: ConfirmEmailRequest, background: BackgroundTasks) -> Dict[str, Any]:
+    user = _user(request)
+    try:
+        email = AUTH.confirm_email(user["username"], req.code)
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    _audit(request, "email_confirmed")
+    if email != user["email"]:
+        _notify(
+            background, user, "your email address was changed", "The email address of your account was changed to another one."
+        )
+    return _profile_payload(user["username"])
+
+
+@app.post("/api/account/delete")
+def api_delete_own_account(request: Request, req: DeleteAccountRequest, background: BackgroundTasks) -> Response:
+    """Delete your own account for good and erase everything it holds in memory."""
+    user = _user(request)
+    _confirm_password(request, req.current_password)
+    try:
+        ended = AUTH.delete_user(user["username"])
+    except AuthError:
+        raise HTTPException(
+            status_code=400,
+            detail="You are the only active administrator. Make someone else an administrator first, then delete your account.",
+        )
+    for ws in ended:
+        STORE.purge(ws)
+    _audit(request, "account_deleted", "by its owner")
+    if user["email"] and user["email_verified"] and email_enabled():
+        background.add_task(
+            send_email, user["email"], "your account was deleted", f"Hello {user['username']},\n\nYour account was deleted as requested.\n"
+        )
+    response = JSONResponse({"deleted": True}, background=background)
+    response.delete_cookie(AUTH_COOKIE, path="/")
     return response
 
 
@@ -800,7 +1091,7 @@ def api_admin_set_role(request: Request, username: str, req: UserRoleRequest) ->
 def api_admin_delete_user(request: Request, username: str) -> Dict[str, Any]:
     admin = _require_admin(request)
     if username.strip().lower() == admin["username"]:
-        raise HTTPException(status_code=400, detail="You cannot delete your own account.")
+        raise HTTPException(status_code=400, detail="Delete your own account from your profile page.")
     try:
         _end_workspaces(AUTH.delete_user(username))
     except AuthError as exc:

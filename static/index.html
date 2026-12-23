@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
   <title>StrataForge — Validated, Leakage-Guarded Data Modeling</title>
   <meta name="description" content="StrataForge: Upload local datasets, validate format and model compatibility across 11 scientific classifications and 62 data models, inspect Leakage-Guarded diagnostics, and download reproducible outputs." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230f6e66'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='white' font-family='Georgia,serif' font-weight='700' font-size='15'%3ESF%3C/text%3E%3C/svg%3E" />
@@ -10,8 +11,11 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/static/css/styles.css" />
+  <!-- Not deferred: applies the saved theme before the first paint, so dark mode never flashes white -->
+  <script src="/static/js/theme.js"></script>
 </head>
 <body class="is-locked">
+  <a class="skip-link" href="#app-main">Skip to main content</a>
   <!-- ==================== SIGN-IN & PASSWORD CHANGE ==================== -->
   <div class="auth-screen" id="auth-screen">
     <div class="auth-card">
@@ -24,7 +28,7 @@
         <h1 class="auth-title">Sign in</h1>
         <p class="auth-lead">Sign in to upload data and run models.</p>
         <div class="field-group">
-          <label class="field-label" for="login-username">Username</label>
+          <label class="field-label" for="login-username">Username or email</label>
           <input class="text-input" id="login-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
         </div>
         <div class="field-group">
@@ -34,7 +38,7 @@
         <div class="auth-error" id="login-error" role="alert" hidden></div>
         <button class="btn btn-primary btn-block" id="btn-login" type="submit">Sign in</button>
         <p class="auth-foot" id="signup-prompt">New here? <button class="link-btn" id="btn-show-register" type="button">Create an account</button></p>
-        <p class="auth-foot">Forgot your password? Ask an administrator to reset it.</p>
+        <p class="auth-foot"><button class="link-btn" id="btn-show-forgot" type="button">Forgot your password?</button></p>
       </form>
 
       <form id="register-form" class="auth-form" autocomplete="on" novalidate hidden>
@@ -44,6 +48,11 @@
           <label class="field-label" for="reg-username">Username</label>
           <input class="text-input" id="reg-username" autocomplete="username" autocapitalize="none" spellcheck="false" required />
           <span class="field-hint">3–32 characters: lowercase letters, digits, '.', '_' or '-'.</span>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="reg-email">Email <span class="field-optional">(optional)</span></label>
+          <input class="text-input" id="reg-email" type="email" autocomplete="email" autocapitalize="none" spellcheck="false" />
+          <span class="field-hint">Lets you reset a forgotten password yourself. You can add it later in your profile.</span>
         </div>
         <div class="field-group">
           <label class="field-label" for="reg-password">Password</label>
@@ -59,9 +68,47 @@
         <p class="auth-foot">Already have an account? <button class="link-btn" id="btn-show-login" type="button">Sign in</button></p>
       </form>
 
+      <form id="forgot-form" class="auth-form" novalidate hidden>
+        <h1 class="auth-title">Reset your password</h1>
+        <p class="auth-lead" id="forgot-lead">Enter your username or email. We will email a one-time code to the confirmed address of your account.</p>
+        <div class="field-group" id="forgot-identifier-group">
+          <label class="field-label" for="forgot-identifier">Username or email</label>
+          <input class="text-input" id="forgot-identifier" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+        </div>
+        <div class="auth-error" id="forgot-error" role="alert" hidden></div>
+        <button class="btn btn-primary btn-block" id="btn-forgot" type="submit">Email me a code</button>
+        <p class="auth-foot" id="forgot-have-code"><button class="link-btn" id="btn-have-code" type="button">I already have a code</button></p>
+        <p class="auth-foot"><button class="link-btn" data-show-login type="button">Back to sign in</button></p>
+      </form>
+
+      <form id="reset-form" class="auth-form" novalidate hidden>
+        <h1 class="auth-title">Enter your code</h1>
+        <p class="auth-lead" id="reset-lead" role="status"></p>
+        <div class="field-group">
+          <label class="field-label" for="reset-identifier">Username or email</label>
+          <input class="text-input" id="reset-identifier" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="reset-code">One-time code</label>
+          <input class="text-input code-input" id="reset-code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="16" placeholder="XXXXX-XXXXX" required />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="reset-new">New password</label>
+          <input class="text-input" id="reset-new" type="password" autocomplete="new-password" minlength="12" required />
+          <span class="field-hint">At least 12 characters. A few unrelated words make a strong, memorable passphrase.</span>
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="reset-confirm">Confirm new password</label>
+          <input class="text-input" id="reset-confirm" type="password" autocomplete="new-password" required />
+        </div>
+        <div class="auth-error" id="reset-error" role="alert" hidden></div>
+        <button class="btn btn-primary btn-block" id="btn-reset" type="submit">Save new password</button>
+        <p class="auth-foot"><button class="link-btn" id="btn-reset-again" type="button">Request a new code</button> &middot; <button class="link-btn" data-show-login type="button">Back to sign in</button></p>
+      </form>
+
       <form id="password-form" class="auth-form" autocomplete="off" novalidate hidden>
-        <h1 class="auth-title" id="password-form-title">Choose a new password</h1>
-        <p class="auth-lead" id="password-form-lead">Your password was set by an administrator or generated for you. Choose your own to continue.</p>
+        <h1 class="auth-title">Choose a new password</h1>
+        <p class="auth-lead">Your password was set by an administrator or generated for you. Choose your own to continue.</p>
         <input type="text" id="pw-username" name="username" autocomplete="username" hidden />
         <div class="field-group">
           <label class="field-label" for="pw-current">Current password</label>
@@ -79,7 +126,6 @@
         <div class="auth-error" id="password-error" role="alert" hidden></div>
         <button class="btn btn-primary btn-block" id="btn-change-password" type="submit">Save new password</button>
         <div class="auth-alt-actions">
-          <button class="link-btn" id="btn-password-cancel" type="button" hidden>Cancel</button>
           <button class="link-btn" id="btn-password-signout" type="button">Sign out</button>
         </div>
       </form>
@@ -87,37 +133,37 @@
   </div>
 
   <header class="site-header" id="site-header">
-    <div class="header-inner">
-      <div class="brand-block">
-        <a href="#workbench" class="brand-link" id="brand-home-link" data-nav="workbench">
-          <span class="brand-mark" aria-hidden="true">SF</span>
-          <span>
-            <span class="brand-name" id="brand-name">StrataForge</span>
-            <span class="brand-sub">Validated &middot; Leakage-Guarded Analytics</span>
-          </span>
-        </a>
-      </div>
+    <div class="header-inner" id="header-inner">
+      <a href="#workbench" class="brand-link" id="brand-home-link" data-nav="workbench">
+        <span class="brand-mark" aria-hidden="true">SF</span>
+        <span class="brand-name" id="brand-name">StrataForge</span>
+      </a>
 
-      <nav class="main-nav" aria-label="Primary navigation">
-        <button class="nav-tab is-active" id="nav-workbench" data-nav="workbench" type="button">Workbench</button>
-        <button class="nav-tab" id="nav-catalog" data-nav="catalog" type="button">Model Taxonomy</button>
-        <button class="nav-tab" id="nav-docs" data-nav="docs" type="button">Documentation</button>
-        <button class="nav-tab" id="nav-legal" data-nav="legal" type="button">Terms &amp; Rights</button>
-        <button class="nav-tab" id="nav-admin" data-nav="admin" type="button" title="Users &amp; audit log" hidden>Admin</button>
-      </nav>
-
-      <div class="header-actions">
-        <button class="btn btn-ghost btn-sm" id="btn-open-guide" type="button" title="Open the quick guide">Guide</button>
-        <button class="btn btn-outline-danger btn-sm" id="btn-purge-session" type="button" title="Immediately erase your uploaded data and results from server memory">Purge Data</button>
-        <div class="user-menu">
-          <button class="user-chip" id="btn-account" type="button" title="Signed in. Click to change your password." aria-label="Account: change password"><span id="user-chip"></span></button>
+      <!-- Shown inline when it fits, otherwise opened with the menu button -->
+      <div class="header-menu" id="header-menu">
+        <nav class="main-nav" aria-label="Primary navigation">
+          <button class="nav-tab is-active" id="nav-workbench" data-nav="workbench" type="button" aria-current="page">Workbench</button>
+          <button class="nav-tab" id="nav-catalog" data-nav="catalog" type="button">Model Taxonomy</button>
+          <button class="nav-tab" id="nav-docs" data-nav="docs" type="button">Documentation</button>
+          <button class="nav-tab" id="nav-legal" data-nav="legal" type="button">Terms &amp; Rights</button>
+          <button class="nav-tab" id="nav-admin" data-nav="admin" type="button" title="Users &amp; audit log" hidden>Admin</button>
+        </nav>
+        <div class="header-actions">
+          <button class="btn btn-ghost btn-sm" id="btn-open-guide" type="button" title="Open the quick guide">Guide</button>
+          <button class="btn btn-outline-danger btn-sm" id="btn-purge-session" type="button" title="Erase your uploaded data and results from server memory">Purge Data</button>
           <button class="btn btn-secondary btn-sm" id="btn-logout" type="button" title="Sign out and erase your data from server memory">Sign Out</button>
         </div>
+      </div>
+
+      <div class="header-fixed">
+        <button class="btn-round" id="btn-theme" type="button"><span class="theme-icon" aria-hidden="true"></span></button>
+        <button class="user-chip" id="btn-account" data-nav="profile" type="button" title="Your profile" aria-label="Your profile"><span class="user-avatar" id="user-avatar" aria-hidden="true"></span><span id="user-chip"></span></button>
+        <button class="btn-round btn-menu" id="btn-menu" type="button" aria-label="Menu" aria-expanded="false" aria-controls="header-menu"><span class="menu-icon" aria-hidden="true"></span></button>
       </div>
     </div>
   </header>
 
-  <main class="app-main">
+  <main class="app-main" id="app-main" tabindex="-1">
     <!-- ==================== VIEW 1: WORKBENCH ==================== -->
     <section class="view-section is-active" id="view-workbench" aria-labelledby="workbench-heading">
       <div class="workbench-intro">
@@ -341,6 +387,115 @@
       <div id="legal-container"></div>
     </section>
 
+    <!-- ==================== VIEW: PROFILE ==================== -->
+    <section class="view-section" id="view-profile" aria-labelledby="profile-heading">
+      <div class="section-intro">
+        <div class="profile-head">
+          <span class="user-avatar user-avatar-lg" id="profile-avatar" aria-hidden="true"></span>
+          <div>
+            <h1 id="profile-heading" class="page-title">Your Profile</h1>
+            <p class="page-lead" id="profile-summary"></p>
+          </div>
+        </div>
+      </div>
+
+      <div class="profile-grid">
+        <section class="panel" aria-labelledby="pf-username-heading">
+          <h2 class="panel-title" id="pf-username-heading">Username</h2>
+          <p class="panel-desc">The name you sign in with. Your work and settings stay with your account.</p>
+          <form class="profile-form" id="profile-username-form" novalidate>
+            <div class="field-group">
+              <label class="field-label" for="pf-username">Username</label>
+              <input class="text-input" id="pf-username" autocomplete="off" autocapitalize="none" spellcheck="false" required />
+              <span class="field-hint">3–32 characters: lowercase letters, digits, '.', '_' or '-'.</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="pf-username-password">Current password</label>
+              <input class="text-input" id="pf-username-password" type="password" autocomplete="current-password" required />
+            </div>
+            <div class="auth-error" id="pf-username-error" role="alert" hidden></div>
+            <button class="btn btn-primary" type="submit">Save username</button>
+          </form>
+        </section>
+
+        <section class="panel" aria-labelledby="pf-email-heading">
+          <h2 class="panel-title" id="pf-email-heading">Email <span id="pf-email-status"></span></h2>
+          <p class="panel-desc" id="pf-email-desc"></p>
+          <form class="profile-form" id="profile-code-form" novalidate hidden>
+            <div class="field-group">
+              <label class="field-label" for="pf-code">Confirmation code</label>
+              <input class="text-input code-input" id="pf-code" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="16" placeholder="XXXXX-XXXXX" required />
+              <span class="field-hint" id="pf-code-hint"></span>
+            </div>
+            <div class="auth-error" id="pf-code-error" role="alert" hidden></div>
+            <button class="btn btn-primary" type="submit">Confirm email</button>
+          </form>
+          <form class="profile-form" id="profile-email-form" novalidate>
+            <div class="field-group">
+              <label class="field-label" for="pf-email">Email address</label>
+              <input class="text-input" id="pf-email" type="email" autocomplete="email" autocapitalize="none" spellcheck="false" />
+              <span class="field-hint">Leave empty to remove your email.</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="pf-email-password">Current password</label>
+              <input class="text-input" id="pf-email-password" type="password" autocomplete="current-password" required />
+            </div>
+            <div class="auth-error" id="pf-email-error" role="alert" hidden></div>
+            <button class="btn btn-primary" id="btn-save-email" type="submit">Save email</button>
+          </form>
+        </section>
+
+        <section class="panel" aria-labelledby="pf-password-heading">
+          <h2 class="panel-title" id="pf-password-heading">Password</h2>
+          <p class="panel-desc">Other devices signed in to this account will be signed out.</p>
+          <form class="profile-form" id="profile-password-form" novalidate>
+            <div class="field-group">
+              <label class="field-label" for="pf-current">Current password</label>
+              <input class="text-input" id="pf-current" type="password" autocomplete="current-password" required />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="pf-new">New password</label>
+              <input class="text-input" id="pf-new" type="password" autocomplete="new-password" minlength="12" required />
+              <span class="field-hint">At least 12 characters. A few unrelated words make a strong, memorable passphrase.</span>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="pf-confirm">Confirm new password</label>
+              <input class="text-input" id="pf-confirm" type="password" autocomplete="new-password" required />
+            </div>
+            <div class="auth-error" id="pf-password-error" role="alert" hidden></div>
+            <button class="btn btn-primary" type="submit">Change password</button>
+          </form>
+        </section>
+
+        <section class="panel" aria-labelledby="pf-appearance-heading">
+          <h2 class="panel-title" id="pf-appearance-heading">Appearance</h2>
+          <p class="panel-desc">Saved in this browser.</p>
+          <fieldset class="theme-choices">
+            <legend class="field-label">Theme</legend>
+            <label class="theme-choice"><input type="radio" name="theme" value="system" /> Same as my device</label>
+            <label class="theme-choice"><input type="radio" name="theme" value="light" /> Light</label>
+            <label class="theme-choice"><input type="radio" name="theme" value="dark" /> Dark</label>
+          </fieldset>
+        </section>
+      </div>
+
+      <section class="panel panel-danger" aria-labelledby="pf-delete-heading">
+        <h2 class="panel-title" id="pf-delete-heading">Delete Account</h2>
+        <p class="panel-desc">
+          Permanently deletes your account, signs you out everywhere and erases your uploaded data and results. This cannot be undone.
+          The audit log keeps its record of past activity (never file contents).
+        </p>
+        <form class="profile-form" id="profile-delete-form" novalidate>
+          <div class="field-group">
+            <label class="field-label" for="pf-delete-password">Current password</label>
+            <input class="text-input" id="pf-delete-password" type="password" autocomplete="current-password" required />
+          </div>
+          <div class="auth-error" id="pf-delete-error" role="alert" hidden></div>
+          <button class="btn btn-danger" type="submit">Delete my account</button>
+        </form>
+      </section>
+    </section>
+
     <!-- ==================== VIEW 5: USERS & AUDIT (administrators) ==================== -->
     <section class="view-section" id="view-admin" aria-labelledby="admin-heading">
       <div class="section-intro">
@@ -413,7 +568,7 @@
   </footer>
 
   <!-- ==================== FIRST-VISIT INTERACTIVE SHORT GUIDE MODAL ==================== -->
-  <div class="modal-backdrop" id="guide-modal" hidden role="dialog" aria-modal="true" aria-labelledby="guide-modal-title">
+  <dialog class="modal" id="guide-modal" aria-labelledby="guide-modal-title">
     <div class="modal-card">
       <div class="modal-head">
         <span class="modal-step-indicator" id="guide-step-indicator">Step 1 of 4</span>
@@ -432,10 +587,22 @@
         </div>
       </div>
     </div>
-  </div>
+  </dialog>
 
-  <!-- Toast notification -->
-  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+  <!-- Confirmation for actions that cannot be undone -->
+  <dialog class="modal" id="confirm-modal" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+    <div class="modal-card modal-card-sm">
+      <h2 class="modal-title" id="confirm-title"></h2>
+      <p class="modal-body" id="confirm-body"></p>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="btn-confirm-cancel" type="button">Cancel</button>
+        <button class="btn btn-danger" id="btn-confirm-ok" type="button"></button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Notifications -->
+  <div class="toast-stack" id="toast-stack" role="region" aria-label="Notifications"></div>
 
   <script src="/static/js/charts.js"></script>
   <script src="/static/js/docs_content.js"></script>

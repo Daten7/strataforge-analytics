@@ -63,6 +63,8 @@ def main(argv=None) -> int:
                 flags = [u["role"], "active" if u["active"] else "DISABLED"]
                 if u["must_change_password"]:
                     flags.append("must change password")
+                if u["email"]:
+                    flags.append(u["email"] + ("" if u["email_verified"] else " (unconfirmed)"))
                 print(f"{u['username']:<24} {', '.join(flags):<45} last sign-in: {u['last_login_at'] or 'never'}")
         elif args.command in ("create", "reset-password"):
             temporary = not args.password_stdin

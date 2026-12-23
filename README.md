@@ -58,7 +58,8 @@ FastAPI Server (app/main.py, served by Uvicorn via run.py)
   ├── Execution Engine (app/engine.py)       → Train-only pipelines, chronological splits, Model Cards, Python export
   ├── Exporters (app/exports.py)             → CSV, HTML executive report, JSON, Markdown Model Card, Python script
   ├── Exporters also build the Reproducibility Bundle (.zip)
-  ├── Accounts (app/auth.py)                 → Admin-managed users (SQLite, scrypt hashes), sign-in throttling, audit log
+  ├── Accounts (app/auth.py)                 → Self-managed accounts (SQLite, scrypt hashes), sign-in throttling, reset codes, audit log
+  ├── Email (app/mailer.py)                  → Optional SMTP: reset codes, address confirmation, security notices
   └── Session Store (app/session_store.py)   → Per-sign-in datasets & runs in RAM (idle expiry; instant Purge Data; erased at sign-out)
 ```
 
@@ -275,6 +276,18 @@ StrataForge requires signing in. Anyone can **create their own account** from th
   python manage_users.py disable j.smith
   python manage_users.py audit --limit 100
   ```
+- **Your profile:** select your name at the top right to change your username, email or password, pick a light or dark theme, or delete your account (each account change asks for your current password). The only active administrator must make someone else an administrator before deleting their account.
+- **Email and forgotten passwords:** an email address is optional. Once confirmed with a mailed code, it can be used to sign in and to reset a forgotten password with a one-time code (valid 15 minutes, single use). This needs a mail server:
+
+  | Variable | Meaning |
+  | :--- | :--- |
+  | `STRATAFORGE_SMTP_HOST` | SMTP server, e.g. `smtp.gmail.com`. Email is off until this is set |
+  | `STRATAFORGE_SMTP_PORT` | Default `587` (`465` with `ssl`) |
+  | `STRATAFORGE_SMTP_SECURITY` | `starttls` (default), `ssl`, or `none` (only for a relay on the same machine) |
+  | `STRATAFORGE_SMTP_USERNAME`, `STRATAFORGE_SMTP_PASSWORD` | Mail account sign-in. Gmail needs an [app password](https://support.google.com/accounts/answer/185833), not your normal one. Never commit it |
+  | `STRATAFORGE_MAIL_FROM` | Sender address (default: the SMTP username) |
+
+  To try it without a mail server, set `STRATAFORGE_MAIL_CONSOLE=1`: messages, codes included, are printed in the server's terminal. Do not use that on a shared server. Without email, a forgotten password is reset by an administrator or with `manage_users.py`.
 - Accounts and the audit log are stored in `data/strataforge_auth.db` (change with `STRATAFORGE_AUTH_DB`). The folder is git-ignored; back it up and keep it private.
 
 ---
@@ -324,7 +337,13 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 | --- | --- | --- |
 | `GET` | `/api/health` | Health check returning service status and version (no sign-in needed) |
 | `POST` | `/api/auth/login` | Sign in with `{"username", "password"}`; sets the `sf_session` cookie |
-| `POST` | `/api/auth/register` | Create your own account (`username`, `password`) and sign in straight away |
+| `POST` | `/api/auth/register` | Create your own account (`username`, `password`, optional `email`) and sign in straight away |
+| `POST` | `/api/auth/forgot-password` | Email a one-time reset code (`identifier`: username or confirmed email); same answer whether or not the account exists |
+| `POST` | `/api/auth/reset-password` | Set a new password with the code (`identifier`, `code`, `new_password`) |
+| `GET` | `/api/account` | Your profile |
+| `POST` | `/api/account/username`, `/api/account/email` | Change your username (`new_username`) or email (`email`, empty to remove); both need `current_password` |
+| `POST` | `/api/account/email/confirm` | Confirm a new email with its `code` |
+| `POST` | `/api/account/delete` | Delete your own account (`current_password`) |
 | `POST` | `/api/auth/logout` | Sign out and erase the session's in-memory data |
 | `GET` | `/api/auth/me` | The signed-in account |
 | `POST` | `/api/auth/change-password` | Change your password (`current_password`, `new_password`) |
@@ -342,7 +361,7 @@ Interactive OpenAPI documentation is available at `http://localhost:8000/docs` w
 | `GET`, `POST`, `DELETE` | `/api/admin/users…` | Administrators: list, create, reset password, enable/disable, change role, delete accounts |
 | `GET` | `/api/admin/audit` | Administrators: recent audit events (`limit`, `username`) |
 
-Every endpoint except `/api/health`, `/api/auth/login` and `/api/auth/register` requires signing in. Datasets and runs belong to the sign-in that created them. API clients sign in first and then resend the `sf_session` cookie, for example:
+Every endpoint except `/api/health`, `/api/auth/login`, `/api/auth/register`, `/api/auth/forgot-password` and `/api/auth/reset-password` requires signing in. Datasets and runs belong to the sign-in that created them. API clients sign in first and then resend the `sf_session` cookie, for example:
 
 ```python
 import requests

@@ -144,6 +144,15 @@ GOVERNANCE_CONTENT: Dict[str, Any] = {
                     ),
                 },
                 {
+                    "heading": "Your Account & Email Address",
+                    "body": (
+                        "You can change your username, email and password, or delete your account, at any time from your "
+                        "profile. An email address is optional; it is used only for signing in, password reset codes and "
+                        "security notices, and is visible to administrators. Deleting your account removes your username, "
+                        "email and password; the audit log keeps its record of past activity."
+                    ),
+                },
+                {
                     "heading": "Scientific Integrity & Leakage Prevention",
                     "body": (
                         "The platform commits to leak-free train/test preprocessing pipelines, chronological time-series "

@@ -762,7 +762,7 @@ def test_api_requires_sign_in():
     ]:
         r = getattr(anon, method)(path)
         assert r.status_code == 401, (path, r.status_code)
-    assert anon.get("/api/auth/me").json() == {"authenticated": False, "signup_enabled": True}
+    assert anon.get("/api/auth/me").json() == {"authenticated": False, "signup_enabled": True, "email_enabled": False}
     r = anon.post("/api/upload", files={"file": ("a.csv", b"a,b\n1,2\n")})
     assert r.status_code == 401
     # A made-up cookie is not a session
@@ -811,7 +811,7 @@ def test_failed_sign_ins_are_generic_and_throttled():
     unknown = c.post("/api/auth/login", json={"username": "nobody-here", "password": "wrong password!"})
     # Same answer whether or not the account exists
     assert wrong.status_code == unknown.status_code == 401
-    assert wrong.json() == unknown.json() == {"detail": "Invalid username or password."}
+    assert wrong.json() == unknown.json() == {"detail": "Invalid username, email or password."}
     for _ in range(4):
         c.post("/api/auth/login", json={"username": "throttle-me", "password": "wrong password!"})
     # Locked out for a while, even with the right password
@@ -1024,7 +1024,7 @@ def test_sign_ups_are_rate_limited_per_address_and_can_be_turned_off(monkeypatch
     monkeypatch.setenv("STRATAFORGE_ALLOW_SIGNUP", "0")
     off = _fresh_ip_client("10.9.9.11")
     assert off.post("/api/auth/register", json={"username": "closed-door", "password": "bulk account passphrase"}).status_code == 403
-    assert off.get("/api/auth/me").json() == {"authenticated": False, "signup_enabled": False}
+    assert off.get("/api/auth/me").json() == {"authenticated": False, "signup_enabled": False, "email_enabled": False}
 
 
 # ---------------------------------------------------------------------------
