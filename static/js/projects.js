@@ -163,6 +163,7 @@
     const body = table.createTBody();
     runs.forEach((run) => {
       const row = body.insertRow();
+      if (run.locked) return renderLocked(row, run);
       const box = document.createElement("input");
       box.type = "checkbox";
       box.checked = picked.has(keyOf(run));
@@ -180,6 +181,7 @@
       const model = row.insertCell();
       model.className = "cell-wrap";
       model.append(el("strong", "", run.model_name));
+      if (run.encrypted) model.append(" ", el("span", "badge badge-pass", "Encrypted"));
       if (run.tuned) model.append(" ", el("span", "badge badge-info", "Tuned"));
       model.append(el("span", "cell-sub", fmtWhen(run.completed_at)));
       if (run.note) model.append(el("span", "cell-sub", `Note: ${run.note}`));
@@ -200,6 +202,16 @@
       }
       row.insertCell().appendChild(actions);
     });
+  }
+
+  /** An encrypted run the server has no key for: it can only be deleted. */
+  function renderLocked(row, run) {
+    row.insertCell();
+    const cell = row.insertCell();
+    cell.colSpan = 3;
+    cell.className = "cell-wrap";
+    cell.append(el("strong", "", "Encrypted run"), el("span", "cell-sub", `Saved ${fmtWhen(run.saved_at)}. ${run.locked}`));
+    row.insertCell().appendChild(button("Delete", "btn-outline-danger", () => deleteRun({ ...run, model_name: "This run" })));
   }
 
   async function openRun(run) {
@@ -300,6 +312,8 @@
     if (projects.some((p) => p.id === current)) select.value = current;
     $("save-note").value = "";
     $("save-name").value = "";
+    $("save-encrypt").checked = true;
+    showEncryptHint();
     api.showAuthError("save-error", "");
     toggleNewName();
     $("save-modal").showModal();
@@ -308,6 +322,12 @@
 
   function toggleNewName() {
     $("save-name-group").hidden = $("save-project").value !== "";
+  }
+
+  function showEncryptHint() {
+    const on = $("save-encrypt").checked;
+    $("save-encrypt-on").hidden = !on;
+    $("save-encrypt-off").hidden = on;
   }
 
   async function submitSave() {
@@ -321,7 +341,11 @@
       toggleNewName();
     }
     const name = $("save-project").selectedOptions[0].textContent;
-    await api.postJson(`/api/projects/${encodeURIComponent(id)}/runs`, { run_id: savingRunId, note: $("save-note").value });
+    await api.postJson(`/api/projects/${encodeURIComponent(id)}/runs`, {
+      run_id: savingRunId,
+      note: $("save-note").value,
+      encrypt: $("save-encrypt").checked,
+    });
     $("save-modal").close();
     api.showToast(`Saved to “${name}”.`);
     if ($("view-projects").classList.contains("is-active")) await refresh();
@@ -343,6 +367,7 @@
       await refresh();
     });
     $("save-project").addEventListener("change", toggleNewName);
+    $("save-encrypt").addEventListener("change", showEncryptHint);
     $("btn-save-cancel").addEventListener("click", () => $("save-modal").close());
     $("btn-rename-cancel").addEventListener("click", () => $("rename-modal").close());
     $("btn-project-rename").addEventListener("click", () => {

@@ -680,6 +680,11 @@
         <label class="field-label" for="save-note">Note (optional)</label>
         <input class="text-input" id="save-note" maxlength="500" autocomplete="off" placeholder="What did you try?" />
       </div>
+      <div class="field-group save-encrypt">
+        <label class="checkbox-inline"><input type="checkbox" id="save-encrypt" aria-describedby="save-encrypt-on save-encrypt-off" checked /> <span>Encrypt this run (recommended)</span></label>
+        <span class="field-hint" id="save-encrypt-on">If someone steals or copies the saved files, they can't read them without the server's key. Works the same for you.</span>
+        <span class="field-hint is-warning" id="save-encrypt-off" hidden>Anyone who steals or copies the saved files could read them. To the extent the law allows, StrataForge is not liable for theft of files you choose to save unencrypted.</span>
+      </div>
       <div class="auth-error" id="save-error" role="alert" hidden></div>
       <div class="modal-actions">
         <button class="btn btn-secondary" id="btn-save-cancel" type="button">Cancel</button>

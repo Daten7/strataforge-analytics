@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 GOVERNANCE_CONTENT: Dict[str, Any] = {
-    "last_updated": "2026-12-14",
+    "last_updated": "2026-12-23",
     "summary_verdict": (
         "Yes — including explicit Terms & Conditions, User Rights & Responsibilities, Privacy Notices, "
         "and Statistical/AI Disclaimers is strongly recommended and considered best practice under "
@@ -83,6 +83,17 @@ GOVERNANCE_CONTENT: Dict[str, Any] = {
                         "project or your account."
                     ),
                 },
+                {
+                    "heading": "Who Can Reach Your Data",
+                    "body": (
+                        "Your projects open only for you. Other users and administrators cannot open them in the app, "
+                        "and nothing is saved unless you choose to save it. As with most online services, the server has to read "
+                        "your data to analyze it, so the people who run the server have the technical ability to reach it, even "
+                        "when it is encrypted. That is how the platform can train your models and reopen your work. You stay in "
+                        "control: save only what you need, keep encryption on, and delete anything at any time. For highly "
+                        "confidential data, your organization can run its own copy, so that only your own people run the server."
+                    ),
+                },
             ],
         },
         {
@@ -95,6 +106,15 @@ GOVERNANCE_CONTENT: Dict[str, Any] = {
                     "body": (
                         "You act as the Data Controller for all uploaded files. You are responsible for ensuring you possess "
                         "the legal right, license, or data-subject consent to analyze the data you upload."
+                    ),
+                },
+                {
+                    "heading": "Choosing Whether to Encrypt Saved Runs",
+                    "body": (
+                        "Encryption is switched on whenever you save a run, and we recommend keeping it on. It makes stolen or "
+                        "copied files unreadable without the server's key. If you switch it off, you accept that risk: to the "
+                        "extent the law allows, StrataForge is not liable for loss caused by the theft or copying of files you "
+                        "chose to save unencrypted. This does not limit any rights the law gives you."
                     ),
                 },
                 {

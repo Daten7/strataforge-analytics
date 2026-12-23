@@ -13,3 +13,6 @@ tmp/
 
 # Accounts database (password hashes, audit log): never commit
 data/
+
+# Key that encrypts saved projects: never commit
+keys/

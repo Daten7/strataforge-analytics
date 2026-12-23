@@ -370,6 +370,7 @@ class ProjectRequest(BaseModel):
 class SaveRunRequest(BaseModel):
     run_id: str
     note: str = ""
+    encrypt: bool = True
 
 
 def _ingest_bytes(
@@ -781,9 +782,10 @@ def api_save_run(request: Request, project_id: str, req: SaveRunRequest) -> Dict
             "docx_mode": ds["docx_mode_used"],
         },
         note=req.note,
+        encrypt=req.encrypt,
     )
-    _audit(request, "run_saved", f"run={req.run_id} project={project_id}")
-    return {"id": saved_id, "project_id": project_id}
+    _audit(request, "run_saved", f"run={req.run_id} project={project_id} encrypted={'yes' if req.encrypt else 'no'}")
+    return {"id": saved_id, "project_id": project_id, "encrypted": req.encrypt}
 
 
 @app.get("/api/projects/{project_id}/runs/{run_id}")

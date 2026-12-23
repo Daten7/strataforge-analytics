@@ -221,6 +221,123 @@ def test_accounts_from_older_databases_get_an_id(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# Encryption
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def key_file(tmp_path, monkeypatch):
+    path = tmp_path / "keys" / "k.key"
+    monkeypatch.delenv("STRATAFORGE_ENCRYPTION_KEY", raising=False)
+    monkeypatch.setenv("STRATAFORGE_ENCRYPTION_KEY_FILE", str(path))
+    return path
+
+
+def _everything_on_disk(folder) -> bytes:
+    return b"".join(p.read_bytes() for p in folder.rglob("*") if p.is_file())
+
+
+def _secret_args(run_id: str) -> dict:
+    args = _save_args(run_id, b"name,pay\nCONFIDENTIAL,1\n")
+    args["dataset"].update(filename="merger-plan.xlsx", sheet_name="Layoffs")
+    args.update(summary={"run_id": run_id, "target": "secret_target"}, model=b"MODELBYTES", note="hush-hush")
+    return args
+
+
+SECRETS = (b"CONFIDENTIAL", b"merger-plan", b"Layoffs", b"secret_target", b"hush-hush", b"MODELBYTES")
+
+
+def test_encryption_leaves_nothing_readable_on_disk(tmp_path, key_file):
+    store = ProjectStore(str(tmp_path / "p"))
+    pid = store.create_project("u1", "P")["id"]
+    args = _secret_args("r1")
+    rid = store.save_run("u1", pid, **args, encrypt=True)
+    disk = _everything_on_disk(tmp_path / "p")
+    data_hash = args["dataset"]["data_key"].encode()
+    assert not [s for s in (*SECRETS, data_hash) if s in disk]
+    assert key_file.stat().st_mode & 0o077 == 0
+
+    reopened = ProjectStore(str(tmp_path / "p"))  # as after a restart
+    entry = reopened.get_project("u1", pid)["runs"][0]
+    assert (entry["encrypted"], entry["target"], entry["note"]) == (True, "secret_target", "hush-hush")
+    assert reopened.load_run("u1", pid, rid)["result"] == {}
+    assert reopened.load_output_csv("u1", pid, rid) == args["output_csv"]
+    assert reopened.load_model("u1", pid, rid) == b"MODELBYTES"
+    ds = reopened.load_dataset("u1", pid, entry["dataset_id"])
+    assert (ds["raw"], ds["filename"], ds["sheet_name"]) == (args["dataset"]["raw"], "merger-plan.xlsx", "Layoffs")
+
+
+def test_unencrypted_choice_is_respected_and_files_are_not_shared(tmp_path, key_file):
+    store = ProjectStore(str(tmp_path / "p"))
+    pid = store.create_project("u1", "P")["id"]
+    store.save_run("u1", pid, **_secret_args("r1"), encrypt=False)
+    assert not key_file.exists()
+    assert b"CONFIDENTIAL" in _everything_on_disk(tmp_path / "p")
+    store.save_run("u1", pid, **_secret_args("r2"), encrypt=True)
+    store.save_run("u1", pid, **_secret_args("r3"), encrypt=True)
+    runs = store.get_project("u1", pid)["runs"]
+    assert [r["encrypted"] for r in runs] == [True, True, False]
+    assert runs[0]["dataset_id"] == runs[1]["dataset_id"] != runs[2]["dataset_id"]
+
+
+@pytest.mark.parametrize("replacement", [None, "ab" * 32, "not a key"])
+def test_a_lost_or_wrong_key_is_reported_and_never_replaced(tmp_path, key_file, replacement):
+    store = ProjectStore(str(tmp_path / "p"))
+    pid = store.create_project("u1", "P")["id"]
+    rid = store.save_run("u1", pid, **_secret_args("r1"), encrypt=True)
+    original = key_file.read_text()
+    key_file.unlink() if replacement is None else key_file.write_text(replacement)
+    store = ProjectStore(str(tmp_path / "p"))
+    with pytest.raises(ProjectError, match="key is missing or wrong"):
+        store.load_run("u1", pid, rid)
+    with pytest.raises(ProjectError, match="key is missing or wrong"):
+        store.save_run("u1", pid, **_secret_args("r2"), encrypt=True)
+    assert key_file.exists() is (replacement is not None)
+    assert "locked" in store.get_project("u1", pid)["runs"][0]
+    store.save_run("u1", pid, **_secret_args("r3"))  # unencrypted runs still work
+
+    key_file.write_text(original)
+    assert store.load_model("u1", pid, rid) == b"MODELBYTES"
+    key_file.unlink()
+    ProjectStore(str(tmp_path / "p")).delete_run("u1", pid, rid)  # deleting needs no key
+
+
+def test_changed_or_swapped_files_are_refused(tmp_path, key_file):
+    store = ProjectStore(str(tmp_path / "p"))
+    pid = store.create_project("u1", "P")["id"]
+    a = store.save_run("u1", pid, **_secret_args("r1"), encrypt=True)
+    b = store.save_run("u1", pid, **_secret_args("r2"), encrypt=True)
+    os.replace(store._path(pid, f"{a}.model.joblib"), store._path(pid, f"{b}.model.joblib"))
+    with pytest.raises(ProjectError, match="damaged"):
+        store.load_model("u1", pid, b)
+
+
+def test_projects_saved_before_encryption_still_open(tmp_path, key_file):
+    store = ProjectStore(str(tmp_path / "p"))
+    pid = store.create_project("u1", "P")["id"]
+    rid = store.save_run("u1", pid, **_secret_args("r1"))
+    conn = sqlite3.connect(tmp_path / "p" / "projects.db")
+    with conn:
+        for table in ("runs", "datasets"):
+            conn.execute(f"ALTER TABLE {table} DROP COLUMN encrypted")
+        conn.execute("DROP TABLE settings")
+    conn.close()
+    store = ProjectStore(str(tmp_path / "p"))
+    assert store.load_model("u1", pid, rid) == b"MODELBYTES"
+    store.save_run("u1", pid, **_secret_args("r2"), encrypt=True)
+    assert [r["encrypted"] for r in store.get_project("u1", pid)["runs"]] == [True, False]
+
+
+def test_api_encrypts_unless_asked_not_to():
+    c = signed_in_client("chooser")
+    ds = load_sample(c)["dataset_id"]
+    pid = project(c)
+    save(c, pid, run(c, ds)["run_id"])
+    r = c.post(f"/api/projects/{pid}/runs", json={"run_id": run(c, ds)["run_id"], "encrypt": False})
+    assert r.status_code == 200
+    assert [r["encrypted"] for r in c.get(f"/api/projects/{pid}").json()["runs"]] == [False, True]
+
+
+# ---------------------------------------------------------------------------
 # Tuning
 # ---------------------------------------------------------------------------
 

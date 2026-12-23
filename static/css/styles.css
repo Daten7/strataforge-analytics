@@ -2010,6 +2010,18 @@ body.is-locked .auth-screen {
   gap: 6px;
 }
 
+.save-encrypt {
+  gap: 6px;
+}
+
+.save-encrypt .field-hint[hidden] {
+  display: none;
+}
+
+.save-encrypt .is-warning {
+  color: var(--warn);
+}
+
 #save-form .field-group,
 #save-form .auth-error,
 #rename-form .field-group,
